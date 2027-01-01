@@ -276,7 +276,15 @@ impl Store {
 
     /// A problem found while loading the state files, if any.
     pub fn notice(&self) -> Option<String> {
-        self.notice.lock_ok().clone()
+        let notice = self.notice.lock_ok().clone();
+        if self.secrets.stores_plaintext() {
+            const WARNING: &str = "Credentials are stored in plain text. Portable mode or an unavailable system keyring prevents protection. Avoid saving private links and passwords here.";
+            return Some(match notice {
+                Some(detail) => format!("{WARNING}\n{detail}"),
+                None => WARNING.into(),
+            });
+        }
+        notice
     }
 
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<(), Error> {
@@ -290,8 +298,15 @@ impl Store {
         let stale = std::fs::metadata(&backup)
             .and_then(|m| m.modified())
             .map_or(true, |t| t.elapsed().unwrap_or_default() > std::time::Duration::from_secs(60));
-        if stale && path.exists() {
-            let _ = std::fs::copy(&path, &backup);
+        if stale && path.try_exists()? {
+            // A byte copy during migration would leave old plaintext credentials in .bak.
+            // Keep unknown fields and authenticate existing envelopes before replacing anything.
+            let previous: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path)?).map_err(std::io::Error::other)?;
+            let clear = self.secrets.reveal(previous)?;
+            let protected = self.secrets.protect(&clear)?;
+            let bytes = serde_json::to_vec_pretty(&protected).map_err(std::io::Error::other)?;
+            fsio::write_atomic(&backup, &bytes)?;
         }
         fsio::write_atomic(&path, &json)?;
         Ok(())
@@ -409,6 +424,25 @@ pub(crate) fn adopt_legacy_dir(legacy: &Path, new: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_migration_protects_the_previous_copy_too() {
+        let dir = std::env::temp_dir().join(format!("downweave-backup-{}", crate::util::random_token()));
+        let store = Store::open(dir.clone()).unwrap();
+        store.secrets.install_test_key();
+        let mut config = Config { api_token: Some("previous-token".into()), ..Default::default() };
+        let path = dir.join(SETTINGS);
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        config.api_token = Some("new-token".into());
+        store.save_config(&config).unwrap();
+        assert_eq!(store.load_config().unwrap().unwrap(), config);
+        let backup = std::fs::read_to_string(backup_path(&path)).unwrap();
+        assert!(!backup.contains("previous-token") && !backup.contains("new-token"));
+        let previous: Config = serde_json::from_str(&backup).unwrap();
+        assert_eq!(store.secrets.reveal(previous).unwrap().api_token.as_deref(), Some("previous-token"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn earlier_data_moves_to_the_new_folder_once() {
@@ -533,6 +567,7 @@ mod credential_tests {
         let config = Config { api_token: Some("carried-token".into()), ..Default::default() };
         store.save_config(&config).unwrap();
         let text = std::fs::read_to_string(data.join(SETTINGS)).unwrap();
+        assert!(store.notice().unwrap().contains("plain text"));
         assert!(text.contains("carried-token") && !text.contains("stewardget-secret:"));
         drop(store);
         std::fs::remove_dir_all(folder).unwrap();

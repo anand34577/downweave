@@ -723,7 +723,7 @@ impl Engine {
         }
         let patience = Duration::from_secs(self.config().read_timeout_secs);
         let response = tokio::time::timeout(patience, request.send()).await.map_err(|_| Error::Timeout)??;
-        crate::ranged::check_range(&response, start, Some(total), etag.is_some())?;
+        crate::ranged::check_range(&response, start, end, Some(total), etag.as_deref())?;
         session.say(&Answer::Ok).await?;
         let mut body = response.bytes_stream();
         let mut left = end - start;

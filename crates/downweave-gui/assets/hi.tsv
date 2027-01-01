@@ -502,6 +502,53 @@ If the file already exists	अगर फ़ाइल पहले से हो
 Ignore files smaller than	इससे छोटी फ़ाइलें छोड़ें
 Images	तस्वीरें
 Import links	लिंक लाएँ
+Reduce motion	ऐनिमेशन कम करें
+Typography	फ़ॉन्ट और अंक
+Interface font	इंटरफ़ेस का फ़ॉन्ट
+Choose the typeface for menus, file names and body text.	मेन्यू, फ़ाइलों के नाम और मुख्य टेक्स्ट का फ़ॉन्ट चुनें।
+Fixed-width numbers	समान चौड़ाई वाले अंक
+Align digits in transfer columns, speed readings and key statistics.	डाउनलोड के कॉलम, गति और आँकड़ों में अंकों को एक सीध में रखें।
+Speed charts	गति के चार्ट
+Chart style	चार्ट का प्रकार
+Applies to Overview, Statistics, connection charts and transfer details.	यह अवलोकन, आँकड़े, कनेक्शन के चार्ट और डाउनलोड के विवरण पर लागू होता है।
+Area	क्षेत्र
+Line	रेखा
+Bars	स्तंभ
+Time window	समय अवधि
+Choose how much of the latest transfer history to show.	चुनें कि हाल की कितनी डाउनलोड गतिविधि दिखानी है।
+15 s	15 से.
+30 s	30 से.
+60 s	60 से.
+Daily volume	रोज़ का डाउनलोड
+7 d	7 दिन
+30 d	30 दिन
+90 d	90 दिन
+{} active days	{} सक्रिय दिन
+Previous {} days · {}	पिछले {} दिन · {}
+Click a day to pin it. Use arrow keys to move and Esc to clear.	दिन चुनने के लिए क्लिक करें। तीर कुंजियों से दिन बदलें और Esc से चयन हटाएँ।
+Live throughput	मौजूदा गति
+Average {}	औसत {}
+Less	कम
+Jan	जन.
+Feb	फ़र.
+Mar	मार्च
+Apr	अप्रै.
+May	मई
+Jun	जून
+Jul	जुल.
+Aug	अग.
+Sep	सित.
+Oct	अक्तू.
+Nov	नव.
+Dec	दिस.
+Keep progress and status updates, but skip sliding controls, fades and chart scrolling.	प्रगति और स्थिति के अपडेट दिखाएँ, लेकिन कंट्रोल, फ़ेड और चार्ट के ऐनिमेशन बंद करें।
+Download speed	डाउनलोड की गति
+Review waiting	रुके हुए डाउनलोड देखें
+Review failed	असफल डाउनलोड देखें
+Paste links to add (Ctrl+V)	जोड़ने के लिए लिंक पेस्ट करें (Ctrl+V)
+Import links from a text file (Ctrl+O)	टेक्स्ट फ़ाइल से लिंक लाएँ (Ctrl+O)
+Last minute	पिछला मिनट
+Peak {}	अधिकतम {}
 Import links from a file	फ़ाइल से लिंक लाएँ
 Import links from a file…	फ़ाइल से लिंक लाएँ…
 Import links from file…	फ़ाइल से लिंक लाएँ…
@@ -920,7 +967,24 @@ Scheduled limit {}	तय सीमा {}
 Search (Ctrl+K)	खोजें (Ctrl+K)
 Search downloads	डाउनलोड खोजें
 Search history	इतिहास खोजें
-Search names and links (Ctrl+F). Ctrl+K finds any page, setting or action.	नाम और लिंक खोजें (Ctrl+F)। Ctrl+K से कोई भी पेज, सेटिंग या काम मिलता है।
+Search names and links (Ctrl+F). Combine filters like ext:zip status:paused. Use status:active for running transfers.	नाम और लिंक खोजें (Ctrl+F)। फ़िल्टर एक साथ लगाएँ जैसे ext:zip status:paused। चालू डाउनलोड के लिए status:active लिखें।
+Show all	सब दिखाएँ
+Pause shown	दिख रहे डाउनलोड रोकें
+Resume shown	दिख रहे डाउनलोड फिर चलाएँ
+Pause {} visible downloads	दिख रहे {} डाउनलोड रोकें
+Resume {} visible downloads	दिख रहे {} डाउनलोड फिर चलाएँ
+Filter by status	स्थिति के अनुसार छाँटें
+Any status	सभी स्थितियाँ
+Size unknown	आकार अज्ञात
+Storage notice	स्टोरेज की सूचना
+Unprotected credentials	असुरक्षित लॉगिन जानकारी
+Move to trash	ट्रैश में भेजें
+Delete files	फ़ाइलें मिटाएँ
+Clear the search and all filters	खोज और सभी फ़िल्टर हटाएँ
+Select all visible downloads (Ctrl+A)	दिख रहे सभी डाउनलोड चुनें (Ctrl+A)
+Try a name, a site, ext:zip or status:paused.	नाम, साइट, ext:zip या status:paused से खोजें।
+Downweave requests system trash. If the operation fails, the file stays listed.	फ़ाइल को ट्रैश में भेजने की कोशिश होगी। ऐसा न होने पर फ़ाइल सूची में रहेगी।
+Use system trash for completed files. If that fails, Downweave keeps the entry. Turning this off deletes files permanently. Partial data is always deleted directly.	पूरी फ़ाइलें ट्रैश में भेजें। ऐसा न होने पर फ़ाइल सूची में रहेगी। इसे बंद करने पर फ़ाइलें हमेशा के लिए मिटेंगी। अधूरा डेटा सीधे मिटता है।
 Search settings…	सेटिंग्स खोजें…
 Search the list	सूची में खोजें
 Security	सुरक्षा

@@ -127,7 +127,7 @@ pub(crate) fn problem(ui: &mut Ui, p: &Palette, text: &str) {
 
 /// Fades in what `ui` draws from here on, from the moment it first appears.
 fn fade_in(ui: &mut Ui, key: &str) {
-    const TIME: f64 = 0.12;
+    const TIME: f64 = theme::motion::SELECT as f64;
     if theme::reduced_motion() {
         return;
     }
@@ -139,7 +139,7 @@ fn fade_in(ui: &mut Ui, key: &str) {
     ui.data_mut(|d| d.insert_temp(id, (since, pass)));
     let t = ((now - since) / TIME) as f32;
     if t < 1.0 {
-        ui.multiply_opacity(0.2 + 0.8 * t);
+        ui.multiply_opacity(0.55 + 0.45 * theme::motion::ease_out(t));
         ui.ctx().request_repaint();
     }
 }
@@ -1014,7 +1014,7 @@ impl ConfirmRemove {
         Self {
             items: views.iter().map(|d| (d.id, d.file_name.clone(), d.status, d.downloaded)).collect(),
             delete_files,
-            focus_cancel: delete_files,
+            focus_cancel: true,
         }
     }
 }
@@ -1049,7 +1049,9 @@ impl DownweaveApp {
             } else if c.delete_files && (partial > 0 || has_done) {
                 // The riskier choice states its consequence, and keeps the dialog's height steady.
                 let (text, color) = match (self.cfg.use_recycle_bin && has_done, partial > 0) {
-                    (true, false) => ("The files go to the Recycle Bin, where you can restore them.", p.text_dim),
+                    (true, false) => {
+                        ("Downweave requests system trash. If the operation fails, the file stays listed.", p.text_dim)
+                    }
                     (true, true) => {
                         ("Finished files go to the Recycle Bin. Partial data is deleted for good.", p.yellow)
                     }
@@ -1058,14 +1060,18 @@ impl DownweaveApp {
                 note(ui, text, color);
             }
             footer(ui, |ui| {
-                let label = if c.delete_files { "Delete" } else { "Remove" };
-                if widgets::button(ui, ButtonKind::Danger, Some(Icon::Trash), label, true, &p).clicked()
-                    || (!c.delete_files && enter(ui))
-                {
+                let (label, kind, icon) = match (c.delete_files, self.cfg.use_recycle_bin && has_done && partial == 0) {
+                    (false, _) => ("Remove from list", ButtonKind::Ghost, None),
+                    (true, true) => ("Move to trash", ButtonKind::Danger, Some(Icon::Trash)),
+                    (true, false) => ("Delete files", ButtonKind::Danger, Some(Icon::Trash)),
+                };
+                if widgets::button(ui, kind, icon, label, true, &p).clicked() || (!c.delete_files && enter(ui)) {
                     for (id, _, _, _) in &c.items {
                         let r = self.engine.remove(*id, c.delete_files);
+                        if r.is_ok() {
+                            self.selection.remove(id);
+                        }
                         self.report(r);
-                        self.selection.remove(id);
                     }
                     self.engine.save_now();
                     done = true;

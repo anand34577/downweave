@@ -254,7 +254,7 @@ pub struct DownweaveApp {
     maybe_lost: bool,
     window_state: crate::window_state::WindowState,
     /// The appearance currently applied, to notice changes (e.g. OS theme).
-    applied_look: Option<(Palette, f32)>,
+    applied_look: Option<(Palette, f32, bool)>,
     /// The zoom last seen, to notice Ctrl + and Ctrl −.
     seen_zoom: f32,
     last_status: HashMap<DownloadId, Status>,
@@ -272,7 +272,6 @@ pub struct DownweaveApp {
 
 impl DownweaveApp {
     pub fn new(cc: &eframe::CreationContext<'_>, runtime: Runtime, engine: Engine, launch: crate::Launch) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
         let custom_frame = !engine.config().system_title_bar;
         if custom_frame {
             windows_hwnd::round_corners(cc);
@@ -465,7 +464,7 @@ impl DownweaveApp {
         // Outside the range the settings allow, the size goes back to the nearest one.
         let scale = self.engine.config().ui_scale;
         ctx.set_zoom_factor(scale);
-        self.applied_look = self.applied_look.map(|(p, _)| (p, scale));
+        self.applied_look = self.applied_look.map(|(p, _, reduce)| (p, scale, reduce));
         if let Some(draft) = &mut self.settings_draft {
             draft.ui_scale = scale;
         }
@@ -485,18 +484,23 @@ impl DownweaveApp {
                 self.tray = crate::tray::Tray::new(ctx, crate::ICON_RGBA.to_vec(), 128);
             }
         }
-        let palette = Palette::new(config.theme, config.accent, system_dark(ctx));
+        let palette = Palette::from_config(&config, system_dark(ctx));
+        if self.applied_look.is_none_or(|(old, _, _)| old.ui_font != palette.ui_font) {
+            ctx.set_fonts(theme::fonts_for(palette.ui_font));
+        }
         let scale = config.ui_scale;
-        let unchanged =
-            self.applied_look.is_some_and(|(p, s)| s == scale && p.accent == palette.accent && p.bg == palette.bg);
+        let unchanged = self.applied_look.is_some_and(|(p, s, reduce)| {
+            reduce == config.reduce_motion && s == scale && p.accent == palette.accent && p.bg == palette.bg
+        });
+        self.palette = palette;
         if unchanged {
+            self.applied_look = Some((palette, scale, config.reduce_motion));
             return;
         }
-        self.palette = palette;
         ctx.set_theme(if palette.dark { egui::Theme::Dark } else { egui::Theme::Light });
-        palette.apply(ctx);
+        palette.apply(ctx, config.reduce_motion);
         ctx.set_zoom_factor(scale);
-        self.applied_look = Some((palette, scale));
+        self.applied_look = Some((palette, scale, config.reduce_motion));
     }
 
     pub fn toast(&mut self, text: impl Into<String>, color: Color32) {
@@ -552,23 +556,20 @@ impl DownweaveApp {
         {
             return rows.clone();
         }
-        let needle = self.search.to_lowercase();
+        let query = DownloadQuery::parse(&self.search);
         let all = &self.snap.downloads;
         let mut rows: Vec<usize> = (0..all.len())
             .filter(|&i| self.filter.matches(&all[i]))
             .filter(|&i| !self.pending_removal.as_ref().is_some_and(|p| p.ids.contains(&all[i].id)))
-            .filter(|&i| {
-                needle.is_empty()
-                    || all[i].file_name.to_lowercase().contains(&needle)
-                    || all[i].url.to_lowercase().contains(&needle)
-            })
+            .filter(|&i| query.matches(&all[i].file_name, &all[i].url, all[i].status))
             .collect();
         self.table.sort(&mut rows, all);
         let rows = std::rc::Rc::new(rows);
-        let total = RowsTotal {
-            bytes: rows.iter().filter_map(|&i| all[i].total).sum(),
-            active: rows.iter().filter(|&&i| all[i].status.is_active()).count(),
-        };
+        let mut total = RowsTotal::default();
+        for &i in rows.iter() {
+            let d = &all[i];
+            total.add(d.status, d.total, d.downloaded, d.awaiting_link);
+        }
         *self.rows_cache.borrow_mut() = Some((key, rows.clone(), total));
         rows
     }
@@ -807,6 +808,9 @@ impl DownweaveApp {
             return;
         }
         self.selection_scope = (self.filter, self.search.clone());
+        if self.selection.is_empty() {
+            return;
+        }
         let rows = self.visible_rows();
         let shown: BTreeSet<DownloadId> = rows.iter().map(|&i| self.snap.downloads[i].id).collect();
         // One that was only just added isn't in the snapshot yet; it stays selected.
@@ -986,7 +990,16 @@ impl DownweaveApp {
         if self.last_status.len() != self.snap.downloads.len() || !self.selection.is_empty() {
             let ids: std::collections::HashSet<DownloadId> = self.snap.downloads.iter().map(|d| d.id).collect();
             self.last_status.retain(|id, _| ids.contains(id));
-            self.selection.retain(|id| ids.contains(id));
+            if self.page == Page::Downloads
+                && !self.selection.is_empty()
+                && (self.filter != ListFilter::All || !self.search.is_empty())
+            {
+                let visible: std::collections::HashSet<_> =
+                    self.visible_rows().iter().map(|&i| self.snap.downloads[i].id).collect();
+                self.selection.retain(|id| visible.contains(id));
+            } else {
+                self.selection.retain(|id| ids.contains(id));
+            }
         }
         for (text, color) in events {
             self.toast(text, color);
@@ -1315,6 +1328,40 @@ impl DownweaveApp {
                         self.open_palette();
                     }
                 } else {
+                    let room = if room >= 160.0 && self.page == Page::Downloads {
+                        let filter = widgets::icon_button(ui, Icon::Filter, "Filter by status", &p);
+                        egui::Popup::menu(&filter).show(|ui| {
+                            let current = DownloadQuery::parse(&self.search);
+                            for (token, label) in [
+                                ("", "Any status"),
+                                ("active", "In progress"),
+                                ("queued", "Queued"),
+                                ("paused", "Paused"),
+                                ("failed", "Failed"),
+                                ("completed", "Completed"),
+                            ] {
+                                if menu_row(
+                                    ui,
+                                    &p,
+                                    None,
+                                    label,
+                                    true,
+                                    current.status.as_deref().unwrap_or_default() == token,
+                                ) {
+                                    self.search = DownloadQuery::with_status(&self.search, token);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if menu_item(ui, &p, Icon::Close, "Clear search", !self.search.is_empty()) {
+                                self.search.clear();
+                                ui.close();
+                            }
+                        });
+                        room - theme::CONTROL_H - 6.0
+                    } else {
+                        room
+                    };
                     let width = room.clamp(120.0, if compact { 240.0 } else { 320.0 });
                     self.search_box(ui, width);
                 }
@@ -1326,7 +1373,38 @@ impl DownweaveApp {
     fn bulk_actions(&mut self, ui: &mut Ui, compact: bool) {
         let p = self.palette;
         let label = |s: &'static str| if compact { "" } else { s };
-        if let Some(q) = self.shown_queue() {
+        if self.page == Page::Downloads
+            && (!self.search.trim().is_empty() || !matches!(self.filter, ListFilter::All | ListFilter::Queue(_)))
+        {
+            let total = self.visible_total();
+            let snapshot = self.snap.clone();
+            let rows = self.visible_rows();
+            if total.pause > 0
+                && widgets::button(ui, ButtonKind::Ghost, Some(Icon::Pause), label("Pause shown"), true, &p)
+                    .tip(format!("Pause {} visible downloads", total.pause))
+                    .clicked()
+            {
+                for &i in rows.iter() {
+                    let d = &snapshot.downloads[i];
+                    if d.status.can_pause() {
+                        self.pause_one(d);
+                    }
+                }
+            }
+            if total.resume > 0
+                && widgets::button(ui, ButtonKind::Ghost, Some(Icon::Play), label("Resume shown"), true, &p)
+                    .tip(format!("Resume {} visible downloads", total.resume))
+                    .clicked()
+            {
+                for &i in rows.iter() {
+                    let d = &snapshot.downloads[i];
+                    if d.status.can_resume() && !d.awaiting_link {
+                        let result = self.engine.resume(d.id);
+                        self.report(result);
+                    }
+                }
+            }
+        } else if let Some(q) = self.shown_queue() {
             let name = self.engine.config().queue(q).name.clone();
             if widgets::button(ui, ButtonKind::Ghost, Some(Icon::Pause), label("Stop queue"), true, &p)
                 .tip(format!("Pause every download of {name}"))
@@ -1394,14 +1472,14 @@ impl DownweaveApp {
             self.restart_selected();
         }
         if can_pause
-            && widgets::button(ui, ButtonKind::Ghost, Some(Icon::Pause), "Pause", true, &p)
+            && widgets::button(ui, ButtonKind::Ghost, Some(Icon::Pause), label("Pause"), true, &p)
                 .tip("Pause selected (Space)")
                 .clicked()
         {
             self.pause_selected();
         }
         if can_resume
-            && widgets::button(ui, ButtonKind::Ghost, Some(Icon::Play), "Resume", true, &p)
+            && widgets::button(ui, ButtonKind::Ghost, Some(Icon::Play), label("Resume"), true, &p)
                 .tip("Resume selected (Space)")
                 .clicked()
         {
@@ -1439,7 +1517,7 @@ impl DownweaveApp {
                     bottom: 5,
                 }),
             )
-            .tip("Search names and links (Ctrl+F). Ctrl+K finds any page, setting or action.");
+            .tip("Search names and links (Ctrl+F). Combine filters like ext:zip status:paused. Use status:active for running transfers.");
         let focused = r.has_focus();
         icons::paint(
             ui.painter(),
@@ -1756,7 +1834,8 @@ impl DownweaveApp {
             }
             if let Some(note) = &self.snap.load_notice {
                 sep(ui, &p);
-                ui.label(RichText::new("Data restored").size(12.0).color(p.yellow)).tip(note.as_str());
+                let label=if note.starts_with("Credentials") {"Unprotected credentials"} else {"Storage notice"};
+                ui.label(RichText::new(label).size(12.0).color(p.yellow)).tip(note.as_str());
             }
             if wide && self.assist_quiet() {
                 sep(ui, &p);
@@ -2022,7 +2101,7 @@ impl DownweaveApp {
                     if arrive < 1.0 || leave > 0.0 {
                         ui.ctx().request_repaint();
                     }
-                    let shown = (1.0 - (1.0 - arrive).powi(3)) * (1.0 - leave);
+                    let shown = theme::motion::ease_out(arrive) * (1.0 - leave);
                     ui.scope(|ui| {
                         ui.multiply_opacity(shown);
                         Frame::new()
@@ -2109,7 +2188,81 @@ impl Tally {
 #[derive(Clone, Copy, Default)]
 pub struct RowsTotal {
     pub bytes: u64,
+    pub left: u64,
+    pub unknown: usize,
     pub active: usize,
+    pause: usize,
+    resume: usize,
+}
+impl RowsTotal {
+    fn add(&mut self, status: Status, size: Option<u64>, done: u64, awaiting_link: bool) {
+        self.active += usize::from(status.is_active());
+        self.pause += usize::from(status.can_pause());
+        self.resume += usize::from(status.can_resume() && !awaiting_link);
+        if let Some(size) = size {
+            self.bytes = self.bytes.saturating_add(size);
+            if status != Status::Completed {
+                self.left = self.left.saturating_add(size.saturating_sub(done));
+            }
+        } else {
+            self.unknown += 1;
+        }
+    }
+}
+
+/// Plain searches keep phrase matching. Qualifiers can appear in any order.
+#[derive(Default)]
+struct DownloadQuery {
+    text: String,
+    ext: Option<String>,
+    status: Option<String>,
+}
+impl DownloadQuery {
+    fn with_status(input: &str, status: &str) -> String {
+        let mut text = input
+            .split_whitespace()
+            .filter(|word| !word.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case("status")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !status.is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str("status:");
+            text.push_str(status);
+        }
+        text
+    }
+
+    fn parse(input: &str) -> Self {
+        let mut query = Self::default();
+        let lower = input.trim().to_lowercase();
+        let mut words = Vec::new();
+        for word in lower.split_whitespace() {
+            match word.split_once(':') {
+                Some(("ext", v)) if !v.trim_start_matches('.').is_empty() => {
+                    query.ext = Some(v.trim_start_matches('.').into())
+                }
+                Some(("status", v)) if !v.is_empty() => query.status = Some(v.into()),
+                _ => words.push(word),
+            }
+        }
+        query.text = if query.ext.is_none() && query.status.is_none() { lower } else { words.join(" ") };
+        query
+    }
+    fn matches(&self, name: &str, url: &str, status: Status) -> bool {
+        if let Some(want) = &self.status
+            && !(status.label().eq_ignore_ascii_case(want) || (want == "active" && status.is_active()))
+        {
+            return false;
+        }
+        if let Some(ext) = &self.ext
+            && !name.rsplit_once('.').is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext))
+        {
+            return false;
+        }
+        self.text.is_empty() || name.to_lowercase().contains(&self.text) || url.to_lowercase().contains(&self.text)
+    }
 }
 
 /// What [`DownweaveApp::visible_rows`] was computed for.
@@ -2252,7 +2405,7 @@ fn menu_row(ui: &mut Ui, p: &Palette, icon: Option<Icon>, text: &str, enabled: b
 /// Where the wash behind the chosen navigation entry is right now: at `top`, or
 /// on its way there from the entry chosen before.
 fn nav_slide(ui: &Ui, entry: egui::Id, top: f32) -> f32 {
-    const TIME: f64 = 0.16;
+    const TIME: f64 = theme::motion::SURFACE as f64;
     let id = egui::Id::unique("downweave-nav-wash");
     let now = ui.input(|i| i.time);
     // The entry, where the wash was last drawn, where it came from and when it set off.
@@ -2264,7 +2417,7 @@ fn nav_slide(ui: &Ui, entry: egui::Id, top: f32) -> f32 {
     let t = if theme::reduced_motion() { 1.0 } else { ((now - since) / TIME).clamp(0.0, 1.0) as f32 };
     let y = if t < 1.0 {
         ui.ctx().request_repaint();
-        egui::lerp(from..=top, 1.0 - (1.0 - t).powi(3))
+        egui::lerp(from..=top, theme::motion::ease_out(t))
     } else {
         top
     };
@@ -2297,7 +2450,9 @@ fn nav_item(
         let y = nav_slide(ui, response.id, rect.top());
         let wash = egui::Rect::from_min_size(egui::pos2(rect.left(), y), rect.size());
         let clip = if y == rect.top() { ui.clip_rect() } else { ui.ctx().content_rect() };
-        painter.with_clip_rect(clip).rect_filled(wash, corner, p.selected_fill());
+        let marker = painter.with_clip_rect(clip);
+        marker.rect_filled(wash, corner, p.selected_fill());
+        widgets::selection_mark(&marker, wash, 1.0, p);
     } else if hover_t > 0.0 {
         painter.rect_filled(rect, corner, p.track.gamma_multiply(0.7 * hover_t));
     }
@@ -2677,6 +2832,7 @@ impl eframe::App for DownweaveApp {
             .frame(Frame::new().fill(p.sidebar).inner_margin(Margin { left: 0, right: 12, top: 0, bottom: 0 }))
             .show(ui, |ui| ui.push_id("toolbar", |ui| self.toolbar(ui, compact, collapsed)));
 
+        self.trim_selection();
         egui::Panel::bottom("downweave-status")
             .exact_size(28.0)
             .show_separator_line(false)
@@ -2709,9 +2865,9 @@ impl eframe::App for DownweaveApp {
                 if self.page_shown.0 != self.page {
                     self.page_shown = (self.page, Instant::now());
                 }
-                let age = self.page_shown.1.elapsed().as_secs_f32() / 0.14;
+                let age = self.page_shown.1.elapsed().as_secs_f32() / theme::motion::SURFACE;
                 if age < 1.0 && !theme::reduced_motion() {
-                    ui.multiply_opacity(0.25 + 0.75 * age);
+                    ui.multiply_opacity(0.60 + 0.40 * theme::motion::ease_out(age));
                     ui.ctx().request_repaint();
                 }
                 ui.push_id("central", |ui| match self.page {
@@ -2873,6 +3029,29 @@ impl eframe::App for DownweaveApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn query_preserves_phrases_and_combines_filters() {
+        use super::{DownloadQuery, Status};
+        let changed = DownloadQuery::with_status("STATUS:failed My File ext:zip", "paused");
+        assert_eq!(changed, "My File ext:zip status:paused");
+        assert_eq!(DownloadQuery::with_status(&changed, ""), "My File ext:zip");
+        let q = DownloadQuery::parse("  EXT:.zip Project Files status:active ");
+        assert!(q.matches("Project Files.ZIP", "", Status::Connecting));
+        assert!(!q.matches("Project Files.ZIP", "", Status::Failed));
+        assert!(!q.matches("Project Files.zip.exe", "", Status::Downloading));
+        assert!(!q.matches("Project old Files.zip", "", Status::Downloading));
+        assert!(DownloadQuery::parse("https://foo").matches("", "https://Foo/file", Status::Paused));
+    }
+    #[test]
+    fn scoped_actions_and_unknown_sizes() {
+        use super::{RowsTotal, Status};
+        let mut t = RowsTotal::default();
+        t.add(Status::Failed, Some(0), 0, true);
+        t.add(Status::Paused, Some(80), 20, false);
+        t.add(Status::Downloading, None, 200, false);
+        t.add(Status::Completed, Some(20), 20, false);
+        assert_eq!((t.pause, t.resume, t.active, t.unknown, t.bytes, t.left), (1, 1, 1, 1, 100, 60));
+    }
     #[test]
     fn file_links() {
         let config = downweave_core::Config::default();

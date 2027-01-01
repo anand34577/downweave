@@ -97,7 +97,7 @@ impl Ranged {
             request = request.header(header::IF_RANGE, etag);
         }
         let response = tokio::time::timeout(self.timeout, request.send()).await.map_err(|_| Error::Timeout)??;
-        check_range(&response, from, Some(self.total), self.etag.is_some())?;
+        check_range(&response, from, end, Some(self.total), self.etag.as_deref())?;
         let mut body = response.bytes_stream();
         while (have.len() as u64) < end - start {
             let Some(piece) = tokio::time::timeout(self.timeout, body.next()).await.map_err(|_| Error::Timeout)? else {
@@ -121,21 +121,27 @@ impl Ranged {
 pub(crate) fn check_range(
     response: &reqwest::Response,
     from: u64,
+    end: u64,
     total: Option<u64>,
-    has_etag: bool,
+    etag: Option<&str>,
 ) -> Result<(), Error> {
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {
             let range = response.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
-            if range.and_then(probe::parse_content_range_start) != Some(from) {
+            let (first, limit, length) = range.and_then(probe::parse_content_range).ok_or(Error::RangeIgnored)?;
+            if first != from || limit != end || response.content_length().is_some_and(|n| n != limit - first) {
                 return Err(Error::RangeIgnored);
             }
-            if range.and_then(probe::parse_content_range_total) != total {
+            if Some(length) != total
+                || etag.is_some_and(|expected| {
+                    response.headers().get(header::ETAG).is_some_and(|actual| actual != expected)
+                })
+            {
                 return Err(Error::RemoteChanged);
             }
             Ok(())
         }
-        StatusCode::OK if has_etag => Err(Error::RemoteChanged),
+        StatusCode::OK if etag.is_some() => Err(Error::RemoteChanged),
         StatusCode::OK => Err(Error::RangeIgnored),
         _ => Err(probe::http_error(response)),
     }

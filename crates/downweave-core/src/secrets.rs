@@ -53,6 +53,15 @@ impl Secrets {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_test_key(&self) {
+        self.keys.lock_ok().insert(self.id.clone(), [7; 32]);
+    }
+
+    pub(crate) fn stores_plaintext(&self) -> bool {
+        self.plain.load(Ordering::Relaxed)
+    }
+
     fn key(&self, id: &str, create: bool) -> Result<[u8; 32], Error> {
         let mut keys = self.keys.lock_ok();
         if let Some(key) = keys.get(id) {
@@ -95,7 +104,9 @@ impl Secrets {
             Ok(key) => key,
             // Nothing was ever encrypted here (loading it would have failed
             // first), so keeping the value as it is loses nothing.
-            Err(_) => {
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("Credential store unavailable: {_error}");
                 self.plain.store(true, Ordering::Relaxed);
                 return Ok(text.to_owned());
             }
@@ -289,7 +300,7 @@ mod tests {
     #[test]
     fn envelopes_round_trip_old_settings_and_detect_tampering() {
         let secrets = Secrets::new(Path::new("credential-unit-test"));
-        secrets.keys.lock_ok().insert(secrets.id.clone(), [7; 32]);
+        secrets.install_test_key();
         let old = serde_json::json!({"proxy":"http://user:secret@localhost:8080", "api_token":"secret-token", "headers":[["Authorization","Bearer private"]], "url":"https://example.org/public"});
         assert_eq!(secrets.reveal(old.clone()).unwrap(), old);
         let protected = secrets.protect(&old).unwrap();

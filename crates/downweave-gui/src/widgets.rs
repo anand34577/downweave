@@ -1,7 +1,7 @@
 //! Custom-painted widgets: buttons, progress bars, the connection map and charts.
 
 use downweave_core::util::{format_bytes, format_speed};
-use downweave_core::{DayTotal, DownloadView, Status};
+use downweave_core::{ChartStyle, DayTotal, DownloadView, Status};
 use egui::epaint::PathStroke;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -9,7 +9,7 @@ use egui::{
 
 use crate::icons::{self, Icon};
 use crate::lang::{Hint, Say, Tip};
-use crate::theme::{CAPS_TRACKING, CONTROL_H, Palette, radius};
+use crate::theme::{CAPS_TRACKING, CONTROL_H, Palette, motion, radius};
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -37,7 +37,34 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
 /// Hover and focus fades of controls: 0 to 1 while `on`.
 pub fn fade(ui: &Ui, id: egui::Id, on: bool) -> f32 {
-    ui.ctx().animate_bool_with_time(id, on, if crate::theme::reduced_motion() { 0.0 } else { 0.1 })
+    if crate::theme::reduced_motion() {
+        return if on { 1.0 } else { 0.0 };
+    }
+    ui.ctx().animate_bool_with_time(id, on, motion::HOVER)
+}
+
+/// A shape cue keeps selection visible even when hue is hard to distinguish.
+pub fn selection_mark(painter: &egui::Painter, rect: Rect, amount: f32, p: &Palette) {
+    if amount <= 0.0 {
+        return;
+    }
+    let height = (rect.height() * 0.57).min(28.0) * amount;
+    let mark = Rect::from_center_size(rect.left_center() + vec2(3.0, 0.0), vec2(3.0, height));
+    painter.rect_filled(mark, CornerRadius::same(2), p.accent);
+}
+
+/// Paint behind the content. Pointer targets and keyboard focus never move.
+pub fn row_surface(ui: &Ui, rect: Rect, id: egui::Id, selected: bool, hot: bool, p: &Palette) {
+    let hover = fade(ui, id.with("row-hot"), hot);
+    let amount = fade(ui, id.with("row-selected"), selected);
+    let corner = CornerRadius::same(radius::MD);
+    if hover > 0.0 {
+        ui.painter().rect_filled(rect, corner, p.card_hover.gamma_multiply(hover * (1.0 - amount)));
+    }
+    if amount > 0.0 {
+        ui.painter().rect_filled(rect, corner, p.selected_fill().gamma_multiply(amount));
+        selection_mark(ui.painter(), rect, amount, p);
+    }
 }
 
 /// The file-type mark of a large row: a sheet with the icon and the extension.
@@ -87,7 +114,14 @@ pub struct Stat<'a> {
 pub fn stat_strip(ui: &mut Ui, stats: &[Stat<'_>], p: &Palette) -> Option<usize> {
     const H: f32 = 64.0;
     let width = ui.available_width();
-    let per_row = if width >= stats.len() as f32 * 170.0 { stats.len() } else { 2 }.max(1);
+    let per_row = if width < 300.0 {
+        1
+    } else if width >= stats.len() as f32 * 170.0 {
+        stats.len()
+    } else {
+        2
+    }
+    .max(1);
     let rows = stats.len().div_ceil(per_row);
     let (area, _) = ui.allocate_exact_size(vec2(width, H * rows as f32), Sense::hover());
     let rule = Stroke::new(1.0, p.border);
@@ -99,12 +133,20 @@ pub fn stat_strip(ui: &mut Ui, stats: &[Stat<'_>], p: &Palette) -> Option<usize>
         let clickable = !s.tip.is_empty();
         let id = ui.scope_id().with(("stat", s.label));
         let r = ui.interact(cell, id, if clickable { Sense::click() } else { Sense::hover() });
-        let hot = fade(ui, id.with("hover"), clickable && r.hovered());
+        let hot = fade(ui, id.with("hover"), clickable && (r.hovered() || r.has_focus()));
         let painter = ui.painter();
         if col == 0 {
             painter.hline(area.x_range(), cell.top(), rule);
         } else {
             painter.vline(cell.left(), cell.top() + 10.0..=cell.bottom() - 8.0, rule);
+        }
+        if hot > 0.0 {
+            let edge = cell.shrink2(vec2(6.0, 1.0));
+            painter.hline(
+                edge.center().x - edge.width() * 0.5 * hot..=edge.center().x + edge.width() * 0.5 * hot,
+                edge.bottom(),
+                Stroke::new(2.0, p.accent.gamma_multiply(hot)),
+            );
         }
         let x = cell.left() + if col == 0 { 0.0 } else { 18.0 };
         let room = cell.right() - 12.0 - x;
@@ -117,7 +159,7 @@ pub fn stat_strip(ui: &mut Ui, stats: &[Stat<'_>], p: &Palette) -> Option<usize>
             small.clone(),
             lerp_color(p.text_dim, p.text, hot),
         );
-        let font = FontId::new(crate::theme::size::XL - 1.0, crate::theme::semi());
+        let font = p.number_font(crate::theme::size::XL - 1.0, true);
         let value = fit_text(painter, &s.value, &font, room);
         painter.say(pos2(x, cell.top() + 34.0), Align2::LEFT_CENTER, value, font, p.text);
         let color = if s.alert { p.red } else { p.text_dim };
@@ -195,7 +237,10 @@ fn pieces(d: &DownloadView) -> Vec<(f32, f32, bool)> {
 /// a finished download needs no bar.
 pub fn paint_progress(ui: &Ui, rect: Rect, d: &DownloadView, keep_done: bool, p: &Palette) {
     let done = d.status == Status::Completed;
-    let id = egui::Id::unique(("downweave-bar", d.id));
+    if !ui.is_rect_visible(rect) || rect.width() <= 0.0 {
+        return;
+    }
+    let id = ui.scope_id().with(("downweave-bar", d.id));
     let linger = if crate::theme::reduced_motion() { 0.0 } else { 1.6 };
     let t = ui.ctx().animate_bool_with_time(id.with("done"), done, linger);
     let opacity = if done && !keep_done { 1.0 - ((t - 0.6) / 0.4).clamp(0.0, 1.0) } else { 1.0 };
@@ -317,7 +362,13 @@ struct ChartState {
 /// readings scroll in, and the scale eases to a new peak.
 pub fn area_chart(ui: &mut Ui, values: &[f32], size: Vec2, color: Color32, p: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(rect) || rect.width() <= 0.0 {
+        return response;
+    }
     let painter = ui.painter_at(rect.expand2(vec2(0.0, 2.0)));
+    let roomy = rect.height() >= 86.0 && rect.width() >= 216.0;
+    let bounds = rect;
+    let rect = if roomy { Rect::from_min_max(rect.min + vec2(0.0, 22.0), rect.max - vec2(0.0, 3.0)) } else { rect };
     let rule = Stroke::new(1.0, p.border.gamma_multiply(0.7));
     for i in 1..=4 {
         painter.hline(rect.x_range(), rect.top() + rect.height() * i as f32 / 4.0, rule);
@@ -326,8 +377,10 @@ pub fn area_chart(ui: &mut Ui, values: &[f32], size: Vec2, color: Color32, p: &P
         painter.say(rect.center(), Align2::CENTER_CENTER, "No data yet", FontId::proportional(12.0), p.text_dim);
         return response;
     }
+    let values = p.chart_values(values);
+    let key = response.id.with(("speed", p.chart_samples(), p.chart_style as u8));
     let time = ui.input(|i| i.time);
-    let mut state: ChartState = ui.data(|d| d.get_temp(response.id)).unwrap_or_default();
+    let mut state: ChartState = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     let tail = &values[values.len().saturating_sub(6)..];
     if state.tail != tail {
         // The first reading seen is already where it belongs.
@@ -344,9 +397,9 @@ pub fn area_chart(ui: &mut Ui, values: &[f32], size: Vec2, color: Color32, p: &P
     let peak = values.iter().copied().fold(1.0f32, f32::max);
     let max = glide(ui, Some(state.max).filter(|&m| m > 0.0), peak * 1.15, peak * 0.01);
     state.max = max;
-    ui.data_mut(|d| d.insert_temp(response.id, state));
+    ui.data_mut(|d| d.insert_temp(key, state));
 
-    let n = downweave_core::HISTORY_LEN.max(values.len());
+    let n = p.chart_samples();
     let offset = n - values.len();
     let point = |i: usize, v: f32| {
         pos2(
@@ -355,73 +408,169 @@ pub fn area_chart(ui: &mut Ui, values: &[f32], size: Vec2, color: Color32, p: &P
         )
     };
     let points: Vec<Pos2> = values.iter().enumerate().map(|(i, &v)| point(i, v)).collect();
-    // One flat, light tone under the line.
-    let under = color.gamma_multiply(if p.dark { 0.14 } else { 0.09 });
-    let mut fill = egui::epaint::Mesh::default();
-    for pt in &points {
-        fill.colored_vertex(*pt, under);
-        fill.colored_vertex(pos2(pt.x, rect.bottom()), under);
+    if p.chart_style == ChartStyle::Area {
+        // Opacity follows the height of the trace. The baseline stays quiet.
+        let under = color.gamma_multiply(if p.dark { 0.24 } else { 0.15 });
+        let mut fill = egui::epaint::Mesh::default();
+        for pt in &points {
+            fill.colored_vertex(*pt, under);
+            fill.colored_vertex(pos2(pt.x, rect.bottom()), color.gamma_multiply(0.015));
+        }
+        for i in 0..points.len() as u32 - 1 {
+            fill.add_triangle(i * 2, i * 2 + 1, i * 2 + 2);
+            fill.add_triangle(i * 2 + 1, i * 2 + 3, i * 2 + 2);
+        }
+        painter.add(Shape::mesh(fill));
     }
-    for i in 0..points.len() as u32 - 1 {
-        fill.add_triangle(i * 2, i * 2 + 1, i * 2 + 2);
-        fill.add_triangle(i * 2 + 1, i * 2 + 3, i * 2 + 2);
+    let last = values.len() - 1;
+    let tip = points[last].lerp(points[last - 1], lag);
+    if p.chart_style == ChartStyle::Bars {
+        let width = (rect.width() / (n - 1) as f32 * 0.74).clamp(1.0, 20.0);
+        for pt in points {
+            if pt.y < rect.bottom() {
+                let bar = Rect::from_min_max(pt - vec2(width / 2.0, 0.0), pos2(pt.x + width / 2.0, rect.bottom()));
+                painter.rect_filled(bar, CornerRadius::same(if width > 3.0 { 2 } else { 0 }), color);
+            }
+        }
+    } else {
+        painter.add(Shape::line(points, PathStroke::new(if roomy { 1.8 } else { 1.4 }, color)));
     }
-    painter.add(Shape::mesh(fill));
-    painter.add(Shape::line(points, PathStroke::new(1.5, color)));
-    painter.say(
-        rect.left_top() + vec2(0.0, 1.0),
-        Align2::LEFT_TOP,
-        if peak > 1.0 { format_speed(peak as f64) } else { String::new() },
-        FontId::proportional(11.0),
-        p.text_dim,
-    );
-
-    if let Some(hover) = response.hover_pos() {
-        let i = (((hover.x - rect.left()) / rect.width() * (n - 1) as f32).round() as usize).saturating_sub(offset);
-        if let Some(&v) = values.get(i) {
-            let pt = point(i, v);
-            painter.line_segment(
-                [pos2(pt.x, rect.top()), pos2(pt.x, rect.bottom())],
-                Stroke::new(1.0, p.text_dim.gamma_multiply(0.5)),
-            );
-            painter.circle_filled(pt, 3.5, color);
-            let ago = (values.len() - 1 - i) as f32 * downweave_core::SAMPLE_INTERVAL_MS as f32 / 1000.0;
-            let align = if pt.x > rect.center().x { Align2::RIGHT_BOTTOM } else { Align2::LEFT_BOTTOM };
-            painter.say(
-                pt + vec2(0.0, -8.0),
-                align,
-                format!("{} · {ago:.0}s ago", format_speed(v as f64)),
-                FontId::proportional(12.0),
-                p.text,
+    let hovered =
+        response.hover_pos().and_then(|h| chart_sample((h.x - rect.left()) / rect.width(), n, values.len(), lag));
+    if roomy && p.chart_style != ChartStyle::Bars && hovered.is_none() && values[last] > 0.0 {
+        let at = pos2(tip.x.min(rect.right() - 3.5), tip.y);
+        painter.circle(at, 3.0, color, Stroke::new(1.0, p.card));
+    }
+    let mut label = if peak > 1.0 { format!("Peak {}", format_speed(peak as f64)) } else { String::new() };
+    if let Some(i) = hovered {
+        let pt = point(i, values[i]);
+        painter.vline(pt.x, rect.y_range(), Stroke::new(1.0, p.text_dim.gamma_multiply(0.6)));
+        painter.circle(pt, 3.5, color, Stroke::new(1.0, p.card));
+        let ago = (last - i) as f32 * downweave_core::SAMPLE_INTERVAL_MS as f32 / 1000.0;
+        label = format!("{} \u{00b7} {ago:.1}s ago", format_speed(values[i] as f64));
+    }
+    let font = p.number_font(if roomy { 12.0 } else { 11.0 }, false);
+    let mut room = bounds.width();
+    if roomy {
+        let legend = painter.say(
+            bounds.right_top(),
+            Align2::RIGHT_TOP,
+            format!("{} s", p.chart_window.seconds()),
+            font.clone(),
+            p.text_dim,
+        );
+        room -= legend.width() + 10.0;
+    }
+    if !label.is_empty() && (roomy || hovered.is_some()) {
+        let text = fit_text(&painter, &label, &font, room - 6.0);
+        let galley = painter.lay(text, font, if hovered.is_some() { p.text } else { p.text_dim });
+        if !roomy {
+            painter.rect_filled(
+                Rect::from_min_size(bounds.min, galley.size() + vec2(6.0, 2.0)),
+                CornerRadius::same(3),
+                p.card,
             );
         }
+        painter.galley(bounds.min + vec2(if roomy { 0.0 } else { 3.0 }, 0.0), galley, p.text);
     }
     response
 }
 
+/// Invert the animated x-coordinate, excluding unsampled history on the left.
+fn chart_sample(fraction: f32, slots: usize, count: usize, lag: f32) -> Option<usize> {
+    if count < 2 || slots < count || !(0.0..=1.0).contains(&fraction) {
+        return None;
+    }
+    let x = fraction * (slots - 1) as f32 - (slots - count) as f32 - lag;
+    if x < -0.5 {
+        return None;
+    }
+    let last_visible = count - 1 - usize::from(lag > 0.0);
+    Some((x.round() as usize).min(last_visible))
+}
+
+/// Keep the readout in a reserved lane so the first and last bars are readable too.
+fn bar_readout(painter: &egui::Painter, rect: Rect, x: f32, text: &str, p: &Palette) {
+    let font = FontId::proportional(crate::theme::size::SM);
+    let label = fit_text(painter, text, &font, rect.width());
+    let galley = painter.lay(label, font, p.text);
+    let left = (x - galley.size().x / 2.0).clamp(rect.left(), (rect.right() - galley.size().x).max(rect.left()));
+    painter.galley(pos2(left, rect.top()), galley, p.text);
+}
+
 /// Daily totals as vertical bars with hover read-outs.
 pub fn day_bars(ui: &mut Ui, days: &[DayTotal], p: &Palette, height: f32) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    if !ui.is_rect_visible(rect) || rect.width() <= 32.0 || days.is_empty() {
+        return;
+    }
     let painter = ui.painter_at(rect.expand(4.0));
-    let chart = Rect::from_min_max(rect.min + vec2(16.0, 14.0), pos2(rect.max.x - 16.0, rect.max.y - 16.0));
+    let chart = Rect::from_min_max(rect.min + vec2(16.0, 20.0), pos2(rect.max.x - 16.0, rect.max.y - 16.0));
     let max = days.iter().map(|d| d.bytes).max().unwrap_or(0).max(1) as f32;
     let slot = chart.width() / days.len().max(1) as f32;
-    let bar_w = (slot * 0.62).max(2.0);
-    let hovered = response.hover_pos().map(|h| ((h.x - chart.left()) / slot).floor() as usize);
+    let bar_w = (slot * 0.68).clamp(1.0, 42.0);
+    let hovered = response
+        .hover_pos()
+        .filter(|h| chart.x_range().contains(h.x))
+        .map(|h| ((h.x - chart.left()) / slot).floor() as usize);
+    let hovered = hovered.filter(|&i| i < days.len());
+    let key = response.id.with("pinned-day");
+    let mut selected = ui.data(|data| data.get_temp::<i64>(key)).and_then(|day| days.iter().position(|d| d.day == day));
+    if response.clicked() {
+        response.request_focus();
+        let next = hovered.or(Some(days.len() - 1));
+        selected = if selected == next { None } else { next };
+    }
+    if response.has_focus() {
+        focus_ring(ui, rect.shrink(3.0), radius::MD, p);
+        ui.input_mut(|input| {
+            let index = selected.unwrap_or(days.len() - 1);
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                selected = Some(index.saturating_sub(1));
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                selected = Some((index + 1).min(days.len() - 1));
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                selected = None;
+            }
+        });
+    }
+    ui.data_mut(|data| {
+        if let Some(i) = selected {
+            data.insert_temp(key, days[i].day);
+        } else {
+            data.remove::<i64>(key);
+        }
+    });
+    let shown = selected.or(hovered);
+    response.widget_info(|| {
+        crate::lang::labeled(
+            egui::Role::Button,
+            true,
+            shown.map_or_else(
+                || "Daily volume".to_owned(),
+                |i| format!("{} {}", days[i].label(), format_bytes(days[i].bytes)),
+            ),
+        )
+    });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     for (i, d) in days.iter().enumerate() {
         let x = chart.left() + slot * (i as f32 + 0.5);
         let h = (d.bytes as f32 / max * chart.height()).max(if d.bytes > 0 { 3.0 } else { 1.0 });
         let bar = Rect::from_center_size(pos2(x, chart.bottom() - h / 2.0), vec2(bar_w, h));
-        let color = if d.bytes == 0 {
-            p.track
-        } else if hovered == Some(i) {
-            p.text
-        } else {
-            p.accent
-        };
+        let hot = fade(ui, response.id.with(("day", d.day)), shown == Some(i));
+        if selected == Some(i) {
+            painter.rect_filled(
+                Rect::from_center_size(pos2(x, chart.center().y), vec2(slot, chart.height())),
+                CornerRadius::same(3),
+                p.selected_fill(),
+            );
+        }
+        let color = lerp_color(if d.bytes == 0 { p.track } else { p.accent }, p.text, hot);
         painter.rect_filled(bar, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, color);
         // Counted from the newest day, so the last label never crowds the one before it.
-        if (days.len() - 1 - i).is_multiple_of((days.len() / 8).max(1)) {
+        if (days.len() - 1 - i).is_multiple_of((42.0 / slot).ceil().max(1.0) as usize) {
             painter.say(
                 pos2(x, rect.bottom()),
                 Align2::CENTER_BOTTOM,
@@ -430,14 +579,8 @@ pub fn day_bars(ui: &mut Ui, days: &[DayTotal], p: &Palette, height: f32) {
                 p.text_dim,
             );
         }
-        if hovered == Some(i) {
-            painter.say(
-                pos2(x, bar.top() - 3.0),
-                Align2::CENTER_BOTTOM,
-                format_bytes(d.bytes),
-                FontId::proportional(12.0),
-                p.text,
-            );
+        if shown == Some(i) {
+            bar_readout(&painter, rect, x, &format!("{} \u{00b7} {}", d.label(), format_bytes(d.bytes)), p);
         }
     }
 }
@@ -445,24 +588,26 @@ pub fn day_bars(ui: &mut Ui, days: &[DayTotal], p: &Palette, height: f32) {
 /// Counts per hour of the day as bars; the busiest hour is highlighted.
 pub fn hour_bars(ui: &mut Ui, hours: &[u32; 24], p: &Palette, height: f32) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(rect) || rect.width() <= 8.0 {
+        return;
+    }
     let painter = ui.painter_at(rect.expand(4.0));
-    let chart = Rect::from_min_max(rect.min + vec2(4.0, 14.0), pos2(rect.max.x - 4.0, rect.max.y - 14.0));
+    let chart = Rect::from_min_max(rect.min + vec2(4.0, 20.0), pos2(rect.max.x - 4.0, rect.max.y - 14.0));
     let max = (*hours.iter().max().unwrap_or(&0)).max(1) as f32;
     let slot = chart.width() / 24.0;
-    let hovered = response.hover_pos().map(|h| ((h.x - chart.left()) / slot).floor() as usize);
+    let hovered = response
+        .hover_pos()
+        .filter(|h| chart.x_range().contains(h.x))
+        .map(|h| ((h.x - chart.left()) / slot).floor() as usize);
     let busiest = hours.iter().enumerate().max_by_key(|(_, n)| **n).map(|(h, _)| h);
     for (h, &n) in hours.iter().enumerate() {
         let x = chart.left() + slot * (h as f32 + 0.5);
         let bar_h = (n as f32 / max * chart.height()).max(if n > 0 { 3.0 } else { 1.0 });
         let bar = Rect::from_center_size(pos2(x, chart.bottom() - bar_h / 2.0), vec2((slot * 0.7).max(2.0), bar_h));
-        let color = if hovered == Some(h) {
-            p.text
-        } else if busiest == Some(h) {
-            p.accent
-        } else {
-            lerp_color(p.track, p.accent, 0.45)
-        };
-        painter.rect_filled(bar, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, if n == 0 { p.track } else { color });
+        let color = if busiest == Some(h) { p.accent } else { lerp_color(p.track, p.accent, 0.45) };
+        let hot = fade(ui, response.id.with(("hour", h)), hovered == Some(h));
+        let ink = lerp_color(if n == 0 { p.track } else { color }, p.text, hot);
+        painter.rect_filled(bar, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, ink);
         if h % 6 == 0 {
             painter.say(
                 pos2(x, rect.bottom()),
@@ -473,13 +618,7 @@ pub fn hour_bars(ui: &mut Ui, hours: &[u32; 24], p: &Palette, height: f32) {
             );
         }
         if hovered == Some(h) {
-            painter.say(
-                pos2(x, bar.top() - 3.0),
-                Align2::CENTER_BOTTOM,
-                format!("{n} · {h:02}:00"),
-                FontId::proportional(12.0),
-                p.text,
-            );
+            bar_readout(&painter, rect, x, &format!("{n} \u{00b7} {h:02}:00"), p);
         }
     }
 }
@@ -489,30 +628,59 @@ pub fn hour_bars(ui: &mut Ui, hours: &[u32; 24], p: &Palette, height: f32) {
 pub fn heatmap(ui: &mut Ui, days: &[DayTotal], p: &Palette) {
     const GAP: f32 = 3.0;
     // Small square cells, like a calendar; the card does not stretch them to its width.
-    let weeks = days.len().div_ceil(7) + 1;
-    let cell_size = ((ui.available_width() - 4.0) / weeks as f32 - GAP).clamp(9.0, 18.0);
-    let size = vec2(weeks as f32 * (cell_size + GAP), 7.0 * (cell_size + GAP));
+    if days.is_empty() {
+        return;
+    }
+    let first_dow = (days[0].day + 3).rem_euclid(7) as usize;
+    let weeks = (days.len() + first_dow).div_ceil(7);
+    let cell_size = ((ui.available_width() - 42.0) / weeks as f32 - GAP).clamp(8.0, 18.0);
+    let size = vec2(42.0 + weeks as f32 * (cell_size + GAP), 42.0 + 7.0 * (cell_size + GAP));
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(size.x), size.y), Sense::hover());
     let painter = ui.painter_at(rect);
     let max = days.iter().map(|d| d.bytes).max().unwrap_or(0).max(1) as f32;
-    // Weekday of the first day: day 0 of the epoch was a Thursday.
-    let first_dow = days.first().map_or(0, |d| (d.day + 3).rem_euclid(7)) as usize;
+    let origin = rect.min + vec2(39.0, 19.0);
+    let pitch = cell_size + GAP;
+    let small = FontId::proportional(11.0);
+    for (row, label) in [(0, "Mon"), (2, "Wed"), (4, "Fri"), (6, "Sun")] {
+        painter.say(
+            origin + vec2(-6.0, row as f32 * pitch + cell_size / 2.0),
+            Align2::RIGHT_CENTER,
+            label,
+            small.clone(),
+            p.text_dim,
+        );
+    }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut label_end = rect.left();
+    let shade = |level: usize| {
+        if level == 0 { lerp_color(p.card, p.track, 0.6) } else { lerp_color(p.card, p.accent, level as f32 * 0.25) }
+    };
+    let legend = origin + vec2(0.0, 7.0 * pitch + 10.0);
+    let low = painter.say(legend, Align2::LEFT_CENTER, "Less", small.clone(), p.text_dim);
+    for level in 0..=4 {
+        let center = pos2(low.right() + 12.0 + level as f32 * 14.0, legend.y);
+        painter.rect_filled(Rect::from_center_size(center, Vec2::splat(11.0)), CornerRadius::same(2), shade(level));
+    }
+    painter.say(pos2(low.right() + 80.0, legend.y), Align2::LEFT_CENTER, "More", small.clone(), p.text_dim);
+
     let hover = response.hover_pos();
     let mut tip = None;
     for (i, d) in days.iter().enumerate() {
         let slot = first_dow + i;
         let (col, row) = (slot / 7, slot % 7);
-        let cell = Rect::from_min_size(
-            rect.min + vec2(col as f32 * (cell_size + GAP), row as f32 * (cell_size + GAP)),
-            Vec2::splat(cell_size),
-        );
-        let color = if d.bytes == 0 {
-            lerp_color(p.card, p.track, 0.6)
-        } else {
-            // Four steps read better than a continuous scale.
-            let step = ((d.bytes as f32 / max).sqrt() * 4.0).ceil().clamp(1.0, 4.0);
-            lerp_color(p.card, p.accent, step * 0.25)
-        };
+        let cell = Rect::from_min_size(origin + vec2(col as f32 * pitch, row as f32 * pitch), Vec2::splat(cell_size));
+        let (_, month, day) = downweave_core::util::civil_from_days(d.day);
+        if (day == 1 || i == 0) && cell.left() >= label_end && cell.left() + 30.0 <= rect.right() {
+            let label = painter.say(
+                pos2(cell.left(), rect.top()),
+                Align2::LEFT_TOP,
+                months[month as usize - 1],
+                small.clone(),
+                p.text_dim,
+            );
+            label_end = label.right() + 6.0;
+        }
+        let color = shade(((d.bytes as f32 / max).sqrt() * 4.0).ceil().min(4.0) as usize);
         painter.rect_filled(cell, CornerRadius::same(2), color);
         if hover.is_some_and(|h| cell.expand(GAP / 2.0).contains(h)) {
             painter.rect_stroke(cell, CornerRadius::same(3), Stroke::new(1.5, p.text), StrokeKind::Outside);
@@ -883,7 +1051,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     ui.painter().rect_filled(rect, CornerRadius::same(radius::MD), p.track);
     // The thumb slides to the chosen option.
     if let Some(i) = options.iter().position(|(o, _)| *o == *value) {
-        let time = if crate::theme::reduced_motion() { 0.0 } else { 0.14 };
+        let time = if crate::theme::reduced_motion() { 0.0 } else { motion::SELECT };
         let left = widths[..i].iter().sum::<f32>();
         let left = ui.ctx().animate_value_with_time(response.id.with("thumb-x"), left, time);
         let width = ui.ctx().animate_value_with_time(response.id.with("thumb-w"), widths[i], time);
@@ -1606,6 +1774,15 @@ pub fn display_name(file_name: &str, url: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chart_cursor_follows_samples_while_scrolling() {
+        use super::chart_sample;
+        assert_eq!(chart_sample(0.1, 100, 5, 0.0), None);
+        assert_eq!(chart_sample(1.0, 100, 5, 0.0), Some(4));
+        assert_eq!(chart_sample(1.0, 100, 5, 0.8), Some(3));
+        assert_eq!(chart_sample(0.5, 11, 11, 0.75), Some(4));
+        assert_eq!(chart_sample(0.5, 11, 0, 0.0), None);
+    }
     #[test]
     fn amounts_take_the_unit_beside_them() {
         assert_eq!(amount_of("2", 1 << 20), Some(2 << 20));

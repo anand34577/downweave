@@ -35,12 +35,19 @@ pub(crate) async fn probe(client: &Client, url: &Url, headers: &HeaderMap) -> Re
 
     let (total, ranges) = match status {
         StatusCode::PARTIAL_CONTENT => {
-            let total = text(header::CONTENT_RANGE).as_deref().and_then(parse_content_range_total);
+            let total = text(header::CONTENT_RANGE)
+                .as_deref()
+                .and_then(parse_content_range)
+                .filter(|&(start, end, _)| start == 0 && end == 1)
+                .map(|(_, _, total)| total);
             (total, total.is_some())
         }
         StatusCode::RANGE_NOT_SATISFIABLE => {
             // Typically an empty file: `Content-Range: bytes */0`.
-            (text(header::CONTENT_RANGE).as_deref().and_then(parse_content_range_total), false)
+            if !text(header::CONTENT_RANGE).is_some_and(|s| s.trim().eq_ignore_ascii_case("bytes */0")) {
+                return Err(http_error(&resp));
+            }
+            (Some(0), false)
         }
         s if s.is_success() => (resp.content_length(), false),
         _ => return Err(http_error(&resp)),
@@ -102,15 +109,19 @@ pub(crate) fn parse_retry_after(value: &str) -> Option<u64> {
     Some(secs.min(300))
 }
 
-/// `bytes 0-0/12345` → `Some(12345)`; `bytes 0-0/*` → `None`.
-pub(crate) fn parse_content_range_total(value: &str) -> Option<u64> {
-    value.trim().rsplit_once('/')?.1.trim().parse().ok()
-}
-
-/// `bytes 100-199/1000` → `Some((100, 199))`.
-pub(crate) fn parse_content_range_start(value: &str) -> Option<u64> {
-    let range = value.trim().strip_prefix("bytes")?.trim();
-    range.split_once('-')?.0.trim().parse().ok()
+/// Convert HTTP's inclusive interval to the engine's half-open interval.
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (unit, range) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let number = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u64>().ok()).flatten();
+    let (bounds, total) = range.trim().split_once('/')?;
+    let (first, last) = bounds.split_once('-')?;
+    let start = number(first)?;
+    let end = number(last)?.checked_add(1)?;
+    let total = number(total)?;
+    (start < end && end <= total).then_some((start, end, total))
 }
 
 #[cfg(test)]
@@ -119,10 +130,18 @@ mod tests {
 
     #[test]
     fn content_range() {
-        assert_eq!(parse_content_range_total("bytes 0-0/12345"), Some(12345));
-        assert_eq!(parse_content_range_total("bytes */0"), Some(0));
-        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
-        assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));
+        assert_eq!(parse_content_range("Bytes 100-199/1000"), Some((100, 200, 1000)));
+        for bad in [
+            "bytes */0",
+            "bytes 0-0/*",
+            "items 0-0/1",
+            "bytes 2-1/4",
+            "bytes 0-4/4",
+            "bytes 0-18446744073709551615/4",
+            "bytes +1-2/3",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad}");
+        }
     }
 
     #[test]

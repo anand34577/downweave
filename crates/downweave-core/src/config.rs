@@ -38,6 +38,44 @@ impl Theme {
     }
 }
 
+/// Bundled text faces. These do not depend on locally installed fonts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFont {
+    #[default]
+    Plex,
+    UbuntuLight,
+    PlexSemiBold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartStyle {
+    #[default]
+    Area,
+    Line,
+    Bars,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartWindow {
+    Short,
+    Medium,
+    #[default]
+    Minute,
+}
+
+impl ChartWindow {
+    pub fn seconds(self) -> usize {
+        match self {
+            Self::Short => 15,
+            Self::Medium => 30,
+            Self::Minute => 60,
+        }
+    }
+}
+
 /// Highlight colour of the graphical front-end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -358,6 +396,12 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// One-line rows in the download list instead of name plus details (desktop app).
     pub compact_rows: bool,
+    /// Disable decorative motion and interpolation across the desktop UI.
+    pub reduce_motion: bool,
+    pub ui_font: UiFont,
+    pub fixed_width_numbers: bool,
+    pub chart_style: ChartStyle,
+    pub chart_window: ChartWindow,
     /// Show downloads as cards with live figures instead of the list (desktop
     /// app). Off by default; a separate setting so `compact_rows` keeps its meaning.
     pub card_view: bool,
@@ -480,6 +524,11 @@ impl Default for Config {
             completion_sound: true,
             minimize_to_tray: true,
             compact_rows: false,
+            reduce_motion: false,
+            ui_font: UiFont::default(),
+            fixed_width_numbers: false,
+            chart_style: ChartStyle::default(),
+            chart_window: ChartWindow::default(),
             card_view: false,
             hidden_columns: Vec::new(),
             progress_window: true,
@@ -701,6 +750,21 @@ fn default_download_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_settings_migrate_and_round_trip() {
+        let mut cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            (cfg.ui_font, cfg.chart_style, cfg.chart_window.seconds(), cfg.fixed_width_numbers),
+            (UiFont::Plex, ChartStyle::Area, 60, false)
+        );
+        cfg.ui_font = UiFont::UbuntuLight;
+        cfg.fixed_width_numbers = true;
+        cfg.chart_window = ChartWindow::Short;
+        cfg.chart_style = ChartStyle::Bars;
+        let restored: Config = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(restored, cfg);
+    }
 
     #[test]
     fn old_schedule_moves_into_the_main_queue() {

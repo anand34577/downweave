@@ -39,29 +39,19 @@ impl ControlFile {
         fsio::write_atomic(path, &bytes)
     }
 
-    /// Whether the remote file is the one this control file describes. One
-    /// agreeing validator is enough: CDNs often vary the `ETag` between edge
-    /// servers while `Last-Modified` stays put, and vice versa.
+    /// A conflicting strong validator overrides a coarse modification time.
+    /// Users can explicitly choose relaxed resume for a known mirror.
     pub fn matches(&self, total: Option<u64>, etag: Option<&str>, last_modified: Option<&str>) -> bool {
         if self.total != total || total.is_none() {
             return false;
         }
-        let strip = |e: &str| e.trim_start_matches("W/").to_owned();
-        let etag_eq = match (self.etag.as_deref(), etag) {
-            (Some(a), Some(b)) => Some(strip(a) == strip(b)),
-            _ => None,
-        };
-        let lm_eq = match (self.last_modified.as_deref(), last_modified) {
-            (Some(a), Some(b)) => Some(a == b),
-            _ => None,
-        };
-        match (etag_eq, lm_eq) {
-            (Some(true), _) | (_, Some(true)) => true,
-            (Some(false), _) | (_, Some(false)) => false,
-            // Nothing comparable: only safe if neither side has validators.
-            (None, None) => {
-                self.etag.is_none() && etag.is_none() && self.last_modified.is_none() && last_modified.is_none()
-            }
+        if let (Some(old), Some(new)) = (self.etag.as_deref(), etag) {
+            return !old.starts_with("W/") && old == new;
+        }
+        match (self.last_modified.as_deref(), last_modified) {
+            (Some(old), Some(new)) => old == new,
+            (None, None) => self.etag.is_none() && etag.is_none(),
+            _ => false,
         }
     }
 }
@@ -101,9 +91,9 @@ mod tests {
     fn validators() {
         let c = ControlFile::new("u".into(), Some(10), Some("\"abc\"".into()), Some("date".into()));
         assert!(c.matches(Some(10), Some("\"abc\""), Some("other-date")));
-        assert!(c.matches(Some(10), Some("\"xyz\""), Some("date")), "same Last-Modified, edge-specific ETag");
+        assert!(!c.matches(Some(10), Some("\"xyz\""), Some("date")));
         assert!(!c.matches(Some(10), Some("\"xyz\""), Some("other-date")));
-        assert!(c.matches(Some(10), Some("W/\"abc\""), None));
+        assert!(!c.matches(Some(10), Some("W/\"abc\""), None));
         assert!(!c.matches(Some(11), Some("\"abc\""), Some("date")));
         let c = ControlFile::new("u".into(), Some(10), None, Some("date".into()));
         assert!(c.matches(Some(10), None, Some("date")));

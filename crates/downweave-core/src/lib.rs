@@ -83,8 +83,8 @@ pub use carry::{CARRY_EXTENSION, Carried, peek_carried};
 pub use category::{Category, CustomCategory};
 pub use checksum::{Checksum, HashAlgo, hash_file};
 pub use config::{
-    Accent, CloseAction, Config, DEFAULT_API_PORT, ExistingFile, Language, MAIN_QUEUE, Queue, QueueId, Schedule,
-    SpeedSchedule, Theme,
+    Accent, ChartStyle, ChartWindow, CloseAction, Config, DEFAULT_API_PORT, ExistingFile, Language, MAIN_QUEUE, Queue,
+    QueueId, Schedule, SpeedSchedule, Theme, UiFont,
 };
 pub use crawl::{GrabOptions, GrabResult};
 pub use engine::{Engine, EngineOptions};

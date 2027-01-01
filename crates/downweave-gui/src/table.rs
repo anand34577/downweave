@@ -200,42 +200,64 @@ impl DownweaveApp {
 
         // Page header: title and summary, and on the right what can be done
         // with the selection (or with everything in view when nothing is selected).
-        let (strip, _) = ui.allocate_exact_size(vec2(full.width(), 76.0), Sense::hover());
+        let stacked = full.width() < 720.0 && !self.snap.downloads.is_empty();
+        let (header, _) =
+            ui.allocate_exact_size(vec2(full.width(), if stacked { 104.0 } else { 76.0 }), Sense::hover());
+        let mut strip = header;
+        if stacked {
+            strip.max.y = strip.top() + 60.0;
+        }
         let title = self.filter.title(&self.cfg);
+        let total = self.visible_total();
+        let scoped = self.filter != ListFilter::All || !self.search.trim().is_empty();
         let summary = {
-            let total = self.visible_total();
             let noun = if rows.len() == 1 { "download" } else { "downloads" };
-            let mut s = format!("{} {noun} \u{00b7} {}", widgets::grouped(rows.len()), format_bytes(total.bytes));
-            if total.active > 0 {
-                s = format!("{s} \u{00b7} {} active", widgets::grouped(total.active));
+            let count = if self.search.trim().is_empty() {
+                format!("{} {noun}", widgets::grouped(rows.len()))
+            } else {
+                format!(
+                    "{} of {} {noun}",
+                    widgets::grouped(rows.len()),
+                    widgets::grouped(self.tally.listed(self.filter))
+                )
+            };
+            let size = if total.unknown == 0 {
+                format_bytes(total.bytes)
+            } else if total.unknown == rows.len() {
+                "Size unknown".to_string()
+            } else {
+                format!("{} + {} unknown", format_bytes(total.bytes), total.unknown)
+            };
+            if total.active > 0 && full.width() > 700.0 {
+                format!("{count} \u{00b7} {size} \u{00b7} {} active", widgets::grouped(total.active))
+            } else {
+                format!("{count} \u{00b7} {size}")
             }
-            s
         };
-        let title_w = {
-            let painter = ui.painter();
-            let left = strip.left() + CARD_X + 4.0;
-            let t = painter.say(
-                egui::pos2(left, strip.center().y - 10.0),
-                Align2::LEFT_CENTER,
-                title,
-                FontId::new(crate::theme::size::XL + 2.0, crate::theme::semi()),
-                p.text,
-            );
-            let s = painter.say(
-                egui::pos2(left, strip.center().y + 14.0),
-                Align2::LEFT_CENTER,
-                summary,
-                FontId::proportional(crate::theme::size::SM),
-                p.text_dim,
-            );
-            t.width().max(s.width()) + PAD_X + 30.0
-        };
-        let actions = egui::Rect::from_min_max(
-            egui::pos2(strip.left() + title_w, strip.top()),
-            egui::pos2(strip.right() - CARD_X, strip.bottom()),
+        let left = strip.left() + CARD_X + 4.0;
+        let max_text = if stacked { strip.width() - 2.0 * CARD_X - 8.0 } else { strip.width() - 364.0 };
+        let title_font = FontId::new(crate::theme::size::XL + 2.0, crate::theme::semi());
+        let summary_font = FontId::proportional(crate::theme::size::SM);
+        let painter = ui.painter();
+        let t = painter.say(
+            pos2(left, strip.center().y - 10.0),
+            Align2::LEFT_CENTER,
+            widgets::fit_text(painter, &title, &title_font, max_text),
+            title_font,
+            p.text,
         );
+        let s = painter.say(
+            pos2(left, strip.center().y + 14.0),
+            Align2::LEFT_CENTER,
+            widgets::fit_text(painter, &summary, &summary_font, max_text),
+            summary_font,
+            p.text_dim,
+        );
+        let origin =
+            if stacked { pos2(left, strip.bottom()) } else { pos2(t.right().max(s.right()) + 16.0, strip.top()) };
+        let actions = Rect::from_min_max(origin, pos2(header.right() - CARD_X, header.bottom()));
         // Icons alone when the buttons with their names would run into the title.
-        let compact = actions.width() < 560.0;
+        let compact = actions.width() < if self.selection.is_empty() { 410.0 } else { 640.0 };
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(actions).layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
@@ -249,8 +271,31 @@ impl DownweaveApp {
             },
         );
 
-        // Live figures for everything in the list; skipped when the window is short.
-        if cards && full.height() > 560.0 && summary_shown(ui.ctx()) {
+        // Keep global statistics out of filtered views.
+        if scoped && !rows.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(CARD_X);
+                if widgets::button(ui, ButtonKind::Tool, Some(Icon::Close), "Show all", true, &p)
+                    .tip("Clear the search and all filters")
+                    .clicked()
+                {
+                    self.filter = ListFilter::All;
+                    self.search.clear();
+                }
+                if widgets::button(ui, ButtonKind::Tool, Some(Icon::Checks), "Select all shown", true, &p)
+                    .tip("Select all visible downloads (Ctrl+A)")
+                    .clicked()
+                {
+                    self.selection = rows.iter().map(|&i| self.snap.downloads[i].id).collect();
+                }
+                if ui.available_width() > 205.0 && total.left > 0 {
+                    ui.separator();
+                    let left = if total.unknown > 0 { "at least " } else { "" };
+                    ui.label(RichText::new(format!("{left}{} left", format_bytes(total.left))).color(p.text_dim));
+                }
+            });
+            ui.add_space(6.0);
+        } else if !scoped && cards && full.height() > 560.0 && summary_shown(ui.ctx()) {
             self.kpi_strip(ui, full.width());
             ui.add_space(12.0);
         }
@@ -312,11 +357,12 @@ impl DownweaveApp {
 
         // Rows touch; their bands and hairlines do the separating.
         ui.spacing_mut().item_spacing.y = 0.0;
-        let order: Vec<DownloadId> = rows.iter().map(|&i| self.snap.downloads[i].id).collect();
+        // A cheap snapshot handle keeps rows valid while their actions mutate the app.
+        let snapshot = self.snap.clone();
         let mut area = egui::ScrollArea::vertical().id_salt("downweave-table").auto_shrink([false, false]);
         // Keyboard navigation: bring the row with the cursor into view.
         if let Some(target) = self.scroll_to.take()
-            && let Some(i) = order.iter().position(|&id| id == target)
+            && let Some(i) = rows.iter().position(|&i| snapshot.downloads[i].id == target)
         {
             let stride = row_h + ui.spacing().item_spacing.y;
             let (offset, view_h) = self.table_view;
@@ -329,12 +375,11 @@ impl DownweaveApp {
         }
         let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for i in range {
-                // Only the rows on screen are copied.
-                let d = self.snap.downloads[rows[i]].clone();
+                let d = &snapshot.downloads[rows[i]];
                 if cards {
-                    self.card_row(ui, &order, i, &d);
+                    self.card_row(ui, &rows, i, d);
                 } else {
-                    self.row(ui, &order, i, &d, name_w, &cols, row_h);
+                    self.row(ui, &rows, i, d, name_w, &cols, row_h);
                 }
             }
         });
@@ -345,7 +390,28 @@ impl DownweaveApp {
         let p = self.palette;
         let response = ui.interact(cell, egui::Id::unique(("downweave-col", col.title)), Sense::click());
         let active = self.table.sort == col.key;
-        let color = if active || response.hovered() { p.text } else { p.text_dim };
+        let hot = widgets::fade(ui, response.id.with("sort"), response.hovered() || response.has_focus());
+        let color = if active { p.accent } else { widgets::lerp_color(p.text_dim, p.text, hot) };
+        if hot > 0.0 {
+            ui.painter().rect_filled(
+                cell.shrink(1.0),
+                CornerRadius::same(crate::theme::radius::SM),
+                p.card_hover.gamma_multiply(hot),
+            );
+        }
+        if response.has_focus() {
+            widgets::focus_ring(ui, cell.shrink(3.0), crate::theme::radius::SM, &p);
+        }
+        response.widget_info(|| {
+            let state = if !active {
+                ""
+            } else if self.table.ascending {
+                ", ascending"
+            } else {
+                ", descending"
+            };
+            crate::lang::labeled(egui::Role::Button, true, format!("{}{state}", col.title))
+        });
         let (anchor, pos) = if col.right {
             (Align2::RIGHT_CENTER, cell.right_center() - vec2(18.0, 0.0))
         } else {
@@ -416,7 +482,7 @@ impl DownweaveApp {
     fn row(
         &mut self,
         ui: &mut Ui,
-        order: &[DownloadId],
+        order: &[usize],
         index: usize,
         d: &DownloadView,
         name_w: f32,
@@ -445,8 +511,8 @@ impl DownweaveApp {
         let band = rect.shrink2(vec2(ROW_INSET, 1.0));
         let corner = CornerRadius::same(crate::theme::radius::MD);
         let is_cursor = self.cursor == Some(d.id);
+        widgets::row_surface(ui, band, response.id, selected, ui.rect_contains_pointer(rect), &p);
         if selected {
-            painter.rect_filled(band, corner, p.selected_fill());
             if is_cursor && self.selection.len() > 1 {
                 painter.rect_stroke(
                     band,
@@ -455,9 +521,7 @@ impl DownweaveApp {
                     egui::StrokeKind::Inside,
                 );
             }
-        } else if response.hovered() {
-            painter.rect_filled(band, corner, p.card_hover);
-        } else if index > 0 && !self.selection.contains(&order[index - 1]) {
+        } else if index > 0 && !self.selection.contains(&self.snap.downloads[order[index - 1]].id) {
             // Hairline between unselected rows, kept short of the edges.
             painter.line_segment(
                 [band.left_top() + vec2(PAD_X - ROW_INSET, -1.0), band.right_top() - vec2(12.0, 1.0)],
@@ -470,7 +534,7 @@ impl DownweaveApp {
         let compact = row_h <= ROW_H_COMPACT;
         let tile = if compact { 16.0 } else { 20.0 };
         let icon_rect = Rect::from_min_size(pos2(x, rect.center().y - tile / 2.0), vec2(tile, tile));
-        icons::paint(&painter, icon_rect, Icon::for_category(d.category), p.text_dim);
+        icons::paint(&painter, icon_rect, Icon::for_category(d.category), if selected { p.accent } else { p.text_dim });
         let text_x = x + tile + 12.0;
         let name_rect = Rect::from_min_max(pos2(text_x, rect.top()), pos2(x + name_w - 12.0, rect.bottom()));
         let name_font = FontId::new(crate::theme::size::MD, egui::FontFamily::Proportional);
@@ -518,7 +582,7 @@ impl DownweaveApp {
             // Nothing transferred and no size known: quiet cells instead of a dash and an empty bar.
             let untouched = d.downloaded == 0 && d.total.is_none() && !d.status.is_active();
             let right = cell.right_center() - vec2(18.0, 0.0);
-            let small = FontId::proportional(12.0);
+            let small = if col.key == SortKey::Added { FontId::proportional(12.0) } else { p.number_font(12.0, false) };
             match col.key {
                 SortKey::Size => {
                     let text = match d.total {
@@ -539,7 +603,7 @@ impl DownweaveApp {
                             cell.right_center() - vec2(8.0, 0.0),
                             Align2::RIGHT_CENTER,
                             format!("{:.1}%", (f * 1000.0).floor() / 10.0),
-                            FontId::proportional(12.0),
+                            p.number_font(12.0, false),
                             p.text,
                         );
                     }
@@ -591,21 +655,30 @@ impl DownweaveApp {
         &mut self,
         ui: &mut Ui,
         response: &egui::Response,
-        order: &[DownloadId],
+        order: &[usize],
         index: usize,
         d: &DownloadView,
         selected: bool,
     ) {
+        response.widget_info(|| {
+            let name = widgets::display_name(&d.file_name, &d.url);
+            let state = crate::lang::tr(d.status.label());
+            let percent = d.fraction().map(|f| format!(", {:.0}%", f * 100.0)).unwrap_or_default();
+            crate::lang::selected(egui::Role::Button, true, selected, format!("{name}, {state}{percent}"))
+        });
+        if response.has_focus() {
+            widgets::focus_ring(ui, response.rect.shrink(3.0), crate::theme::radius::MD, &self.palette);
+        }
         if response.clicked() || response.secondary_clicked() && !selected {
             self.cursor = Some(d.id);
             let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
             if shift && let Some(anchor) = self.anchor {
-                let a = order.iter().position(|&id| id == anchor).unwrap_or(index);
+                let a = order.iter().position(|&i| self.snap.downloads[i].id == anchor).unwrap_or(index);
                 let (lo, hi) = (a.min(index), a.max(index));
                 if !ctrl {
                     self.selection.clear();
                 }
-                self.selection.extend(order[lo..=hi].iter().copied());
+                self.selection.extend(order[lo..=hi].iter().map(|&i| self.snap.downloads[i].id));
             } else if ctrl {
                 if !self.selection.remove(&d.id) {
                     self.selection.insert(d.id);
@@ -625,8 +698,7 @@ impl DownweaveApp {
                 self.open_progress(d.id);
             }
         }
-        let d = d.clone();
-        response.context_menu(|ui| self.context_menu(ui, &d));
+        response.context_menu(|ui| self.context_menu(ui, d));
     }
 
     /// The list (the default) or cards; remembered in the configuration.
@@ -652,12 +724,12 @@ impl DownweaveApp {
         let p = self.palette;
         let s = &self.snap;
         let now = downweave_core::util::now_unix();
-        let unfinished: Vec<&DownloadView> = s.downloads.iter().filter(|d| d.status != Status::Completed).collect();
+        let total = self.visible_total();
         let active = self.tally.count(Status::is_active);
         let waiting = self.tally.count(|x| matches!(x, Status::Queued | Status::Paused));
-        let left: u64 = unfinished.iter().filter_map(|d| d.total.map(|t| t.saturating_sub(d.downloaded))).sum();
+        let left = total.left;
         let connections: usize = s.downloads.iter().map(|d| d.connections).sum();
-        let peak = s.history.iter().copied().fold(0.0f32, f32::max);
+        let peak = p.chart_values(&s.history).iter().copied().fold(0.0f32, f32::max);
         let finished_today =
             s.downloads.iter().filter(|d| d.finished_at.is_some_and(|t| now.saturating_sub(t) < 86_400)).count();
         let dir = self.cfg.download_dir.clone();
@@ -665,7 +737,12 @@ impl DownweaveApp {
 
         let speed = s.speed;
         let today = s.stats.today(now);
-        let eta = if speed > 1.0 && left > 0 {
+        let eta = if speed > 1.0
+            && left > 0
+            && total.unknown == 0
+            && waiting == 0
+            && self.tally.count(|s| s == Status::Failed) == 0
+        {
             format!(" \u{00b7} ~{}", format_duration((left as f64 / speed) as u64))
         } else {
             String::new()
@@ -692,7 +769,11 @@ impl DownweaveApp {
             widgets::Stat {
                 label: "In progress",
                 value: format!("{active} active"),
-                sub: format!("{waiting} waiting \u{00b7} {} left{eta}", format_bytes(left)),
+                sub: if total.unknown > 0 {
+                    format!("{waiting} waiting \u{00b7} {} unknown sizes", total.unknown)
+                } else {
+                    format!("{waiting} waiting \u{00b7} {} left{eta}", format_bytes(left))
+                },
                 alert: false,
                 tip: "Show what is downloading",
             },
@@ -788,7 +869,7 @@ impl DownweaveApp {
 
     /// One download as a card: file mark, name and source, status, a progress
     /// bar with the figures that matter right now, and its main actions.
-    fn card_row(&mut self, ui: &mut Ui, order: &[DownloadId], index: usize, d: &DownloadView) {
+    fn card_row(&mut self, ui: &mut Ui, order: &[usize], index: usize, d: &DownloadView) {
         let p = self.palette;
         let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), CARD_H + CARD_GAP), Sense::hover());
         let card = Rect::from_min_size(slot.min + vec2(CARD_X, 0.0), vec2(slot.width() - CARD_X * 2.0, CARD_H));
@@ -808,20 +889,15 @@ impl DownweaveApp {
         }
 
         let selected = self.selection.contains(&d.id);
-        let hovered = response.hovered();
+        let hot = widgets::fade(ui, response.id.with("hot"), ui.rect_contains_pointer(card) || response.has_focus());
+        let chosen = widgets::fade(ui, response.id.with("chosen"), selected);
         let painter = ui.painter().clone();
         let corner = CornerRadius::same(crate::theme::radius::LG);
-        let (fill, stroke) = if selected {
-            (
-                widgets::lerp_color(p.card, p.accent, if p.dark { 0.10 } else { 0.06 }),
-                Stroke::new(1.5, p.accent.gamma_multiply(0.85)),
-            )
-        } else if hovered {
-            (p.card_hover, Stroke::new(1.0, p.control_border))
-        } else {
-            (p.card, Stroke::new(1.0, p.border))
-        };
-        painter.rect(card, corner, fill, stroke, egui::StrokeKind::Inside);
+        let base = widgets::lerp_color(p.card, p.card_hover, hot);
+        let fill = widgets::lerp_color(base, p.accent, chosen * if p.dark { 0.10 } else { 0.06 });
+        let edge = widgets::lerp_color(widgets::lerp_color(p.border, p.control_border, hot), p.accent, chosen * 0.85);
+        painter.rect(card, corner, fill, Stroke::new(1.0 + 0.5 * chosen, edge), egui::StrokeKind::Inside);
+        widgets::selection_mark(&painter, card, chosen, &p);
 
         let tile = Rect::from_center_size(card.left_center() + vec2(16.0 + 24.0, 0.0), vec2(48.0, 48.0));
         widgets::paint_file_tile(&painter, tile, Icon::for_category(d.category), widgets::extension(&d.file_name), &p);
@@ -963,8 +1039,7 @@ impl DownweaveApp {
         }
         {
             let more = open_menu;
-            let dd = d.clone();
-            egui::Popup::menu(&more).show(|ui| self.context_menu(ui, &dd));
+            egui::Popup::menu(&more).show(|ui| self.context_menu(ui, d));
         }
 
         self.row_interaction(ui, &response, order, index, d, selected);
@@ -1129,7 +1204,7 @@ impl DownweaveApp {
                     "Click Add download, paste a link (Ctrl+V), copy a file link anywhere, or download from your browser with the Downweave extension.",
                 )
             } else if !self.search.is_empty() {
-                (format!("No downloads match “{}”", self.search.trim()), "Check the spelling, or search by site or file type.")
+                (format!("No downloads match “{}”", self.search.trim()), "Try a name, a site, ext:zip or status:paused.")
             } else if matches!(self.filter, ListFilter::Queue(_)) {
                 ("This queue is empty".to_owned(),
                     "Drag downloads onto it in the sidebar, choose Queue in their menu, or pick it when you add a download.",
