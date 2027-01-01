@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use downweave_core::{Accent, Status, Theme};
+use downweave_core::{Accent, ChartStyle, ChartWindow, Status, Theme, UiFont};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Visuals,
 };
@@ -35,6 +35,17 @@ pub mod radius {
 
 /// Letter spacing for short upper-case overlines (section titles, column heads).
 pub const CAPS_TRACKING: f32 = 0.2;
+
+/// Seconds. Hover feedback precedes selection, then larger surface changes.
+pub mod motion {
+    pub const HOVER: f32 = 0.10;
+    pub const SELECT: f32 = 0.14;
+    pub const SURFACE: f32 = 0.16;
+
+    pub fn ease_out(progress: f32) -> f32 {
+        1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3)
+    }
+}
 
 static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -87,9 +98,42 @@ pub struct Palette {
     pub yellow: Color32,
     pub red: Color32,
     pub dark: bool,
+    pub ui_font: UiFont,
+    pub fixed_width_numbers: bool,
+    pub chart_style: ChartStyle,
+    pub chart_window: ChartWindow,
 }
 
 impl Palette {
+    pub fn from_config(config: &downweave_core::Config, system_dark: bool) -> Self {
+        Self {
+            ui_font: config.ui_font,
+            fixed_width_numbers: config.fixed_width_numbers,
+            chart_style: config.chart_style,
+            chart_window: config.chart_window,
+            ..Self::new(config.theme, config.accent, system_dark)
+        }
+    }
+    pub fn number_family(&self, emphasis: bool) -> FontFamily {
+        if self.fixed_width_numbers {
+            FontFamily::Monospace
+        } else if emphasis {
+            semi()
+        } else {
+            FontFamily::Proportional
+        }
+    }
+    pub fn number_font(&self, size: f32, emphasis: bool) -> FontId {
+        FontId::new(size, self.number_family(emphasis))
+    }
+    pub fn chart_samples(&self) -> usize {
+        (self.chart_window.seconds() * 1000 / downweave_core::SAMPLE_INTERVAL_MS as usize)
+            .clamp(2, downweave_core::HISTORY_LEN)
+    }
+    pub fn chart_values<'a>(&self, values: &'a [f32]) -> &'a [f32] {
+        &values[values.len().saturating_sub(self.chart_samples())..]
+    }
+
     /// `system_dark` resolves [`Theme::System`].
     pub fn new(theme: Theme, accent: Accent, system_dark: bool) -> Self {
         let theme = match theme {
@@ -118,11 +162,15 @@ impl Palette {
             yellow: rgb(0xDD, 0xA8, 0x4A),
             red: rgb(0xF0, 0x83, 0x7B),
             dark: true,
+            ui_font: UiFont::default(),
+            fixed_width_numbers: false,
+            chart_style: ChartStyle::default(),
+            chart_window: ChartWindow::default(),
         };
         let mut p = match theme {
             Theme::Light | Theme::System => Self {
-                bg: rgb(0xFF, 0xFF, 0xFF),
-                sidebar: rgb(0xF2, 0xF3, 0xF5),
+                bg: rgb(0xF8, 0xF9, 0xFB),
+                sidebar: rgb(0xEE, 0xF1, 0xF5),
                 card: rgb(0xFF, 0xFF, 0xFF),
                 card_hover: rgb(0xF1, 0xF2, 0xF5),
                 border: rgb(0xE2, 0xE4, 0xE8),
@@ -223,8 +271,8 @@ impl Palette {
         Shadow { offset: [0, offset], blur, spread: 0, color: Color32::from_black_alpha(alpha) }
     }
 
-    pub fn apply(&self, ctx: &egui::Context) {
-        let reduce = system_reduces_motion();
+    pub fn apply(&self, ctx: &egui::Context, prefer_less_motion: bool) {
+        let reduce = prefer_less_motion || system_reduces_motion();
         REDUCED_MOTION.store(reduce, std::sync::atomic::Ordering::Relaxed);
         let mut visuals = if self.dark { Visuals::dark() } else { Visuals::light() };
         visuals.dark_mode = self.dark;
@@ -311,7 +359,8 @@ impl Palette {
             };
             style.interaction.selectable_labels = false;
             // Fades, slides and toggles happen at once when the system asks for less motion.
-            style.animation_time = if reduce { 0.0 } else { 0.15 };
+            style.scroll_animation = if reduce { egui::style::ScrollAnimation::none() } else { Default::default() };
+            style.animation_time = if reduce { 0.0 } else { motion::SELECT };
             // Text that doesn't fit wraps (labels that say `truncate` still cut) instead of
             // widening the row, which would push its neighbours and the window's edge out.
             style.wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -326,17 +375,17 @@ fn accent_colors(accent: Accent, dark: bool) -> (Color32, Color32) {
     let one = |c: Color32| (c, c);
     match (accent, dark) {
         (Accent::Blue, true) => (rgb(0x7F, 0xB0, 0xFF), rgb(0x2F, 0x6B, 0xDB)),
-        (Accent::Blue, false) => one(rgb(0x1D, 0x5F, 0xD6)),
+        (Accent::Blue, false) => one(rgb(0x18, 0x58, 0xCA)),
         (Accent::Teal, true) => (rgb(0x4C, 0xC3, 0xB2), rgb(0x0F, 0x7C, 0x70)),
-        (Accent::Teal, false) => one(rgb(0x0B, 0x75, 0x69)),
+        (Accent::Teal, false) => one(rgb(0x09, 0x6D, 0x62)),
         (Accent::Green, true) => (rgb(0x67, 0xC5, 0x87), rgb(0x2A, 0x7E, 0x48)),
-        (Accent::Green, false) => one(rgb(0x1E, 0x7A, 0x3E)),
+        (Accent::Green, false) => one(rgb(0x1A, 0x70, 0x3A)),
         (Accent::Amber, true) => (rgb(0xE0, 0xA3, 0x3E), rgb(0x99, 0x60, 0x10)),
-        (Accent::Amber, false) => one(rgb(0x95, 0x5A, 0x00)),
+        (Accent::Amber, false) => one(rgb(0x8B, 0x51, 0x00)),
         (Accent::Violet, true) => (rgb(0xAD, 0x97, 0xF5), rgb(0x72, 0x54, 0xD6)),
         (Accent::Violet, false) => one(rgb(0x65, 0x44, 0xC9)),
         (Accent::Rose, true) => (rgb(0xF0, 0x83, 0x9C), rgb(0xC9, 0x3F, 0x65)),
-        (Accent::Rose, false) => one(rgb(0xC4, 0x2A, 0x55)),
+        (Accent::Rose, false) => one(rgb(0xB6, 0x21, 0x4C)),
     }
 }
 
@@ -350,10 +399,21 @@ pub fn icon_family() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 
+pub fn font_sample(face: UiFont) -> FontFamily {
+    FontFamily::Name(
+        match face {
+            UiFont::Plex => "plex",
+            UiFont::PlexSemiBold => "plex-semibold",
+            UiFont::UbuntuLight => "Ubuntu-Light",
+        }
+        .into(),
+    )
+}
+
 /// Installs IBM Plex Sans (UI text) and the Lucide icon font. egui's bundled
 /// fonts stay as fallbacks for what Plex doesn't cover. The Plex files are IBM's
 /// own, unchanged: its licence reserves the name for those.
-pub fn install_fonts(ctx: &egui::Context) {
+pub fn fonts_for(face: UiFont) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
         fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
@@ -369,14 +429,34 @@ pub fn install_fonts(ctx: &egui::Context) {
     add(&mut fonts, "lucide", include_bytes!("../assets/lucide-subset.ttf"));
 
     let fallbacks = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut proportional = vec!["plex".to_owned()];
-    proportional.extend(fallbacks.iter().cloned());
+    let mut proportional = match face {
+        UiFont::Plex => vec!["plex".to_owned()],
+        UiFont::PlexSemiBold => vec!["plex-semibold".to_owned(), "plex".to_owned()],
+        UiFont::UbuntuLight => vec!["Ubuntu-Light".to_owned(), "plex".to_owned()],
+    };
+    for name in &fallbacks {
+        if !proportional.contains(name) {
+            proportional.push(name.clone());
+        }
+    }
+    for face in [UiFont::Plex, UiFont::PlexSemiBold, UiFont::UbuntuLight] {
+        let family = font_sample(face);
+        if let FontFamily::Name(name) = &family {
+            let mut list = vec![name.to_string()];
+            for fallback in &proportional {
+                if !list.contains(fallback) {
+                    list.push(fallback.clone());
+                }
+            }
+            fonts.families.insert(family, list);
+        }
+    }
     let mut semibold = vec!["plex-semibold".to_owned()];
     semibold.extend(fallbacks);
     fonts.families.insert(FontFamily::Proportional, proportional);
     fonts.families.insert(semi(), semibold);
     fonts.families.insert(icon_family(), vec!["lucide".to_owned()]);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 #[cfg(test)]
@@ -398,6 +478,38 @@ mod tests {
 
     /// Every ink on every surface it can sit on, in every theme and accent.
     #[test]
+    fn all_faces_keep_icons_and_numeric_fallbacks() {
+        for (face, first) in
+            [(UiFont::Plex, "plex"), (UiFont::UbuntuLight, "Ubuntu-Light"), (UiFont::PlexSemiBold, "plex-semibold")]
+        {
+            let fonts = fonts_for(face);
+            assert_eq!(fonts.families[&FontFamily::Proportional][0], first);
+            assert_eq!(fonts.families[&icon_family()][0], "lucide");
+            assert_eq!(fonts.families[&FontFamily::Monospace][0], "Hack");
+            assert!(fonts.families.values().flatten().all(|name| fonts.font_data.contains_key(name)));
+        }
+    }
+
+    #[test]
+    fn chart_ranges_keep_the_newest_samples() {
+        let mut p = Palette::new(Theme::Light, Accent::Blue, false);
+        let samples: Vec<_> = (0..120).map(|i| i as f32).collect();
+        for (window, n) in [(ChartWindow::Short, 30), (ChartWindow::Medium, 60), (ChartWindow::Minute, 120)] {
+            p.chart_window = window;
+            assert_eq!(p.chart_values(&samples), &samples[120 - n..]);
+            assert_eq!(p.chart_values(&samples[..5]), &samples[..5]);
+        }
+    }
+
+    #[test]
+    fn transitions_are_bounded_and_settle() {
+        let ease = super::motion::ease_out;
+        assert_eq!(ease(-1.0), 0.0);
+        assert_eq!(ease(2.0), 1.0);
+        assert!(ease(0.5) > 0.5 && ease(0.5) < ease(0.9));
+    }
+
+    #[test]
     fn text_is_readable_in_every_theme() {
         for theme in [Theme::Light, Theme::Dark, Theme::Midnight, Theme::Ocean] {
             for accent in Accent::ALL {
@@ -418,10 +530,12 @@ mod tests {
                     }
                 }
                 // Text on the selection wash.
-                let selected = crate::widgets::lerp_color(p.bg, p.accent, if p.dark { 0.15 } else { 0.10 });
-                for (ink, c) in [("text", p.text), ("dim", p.text_dim), ("accent", p.accent)] {
-                    let k = contrast(c, selected);
-                    assert!(k >= 4.5, "{theme:?}/{accent:?}: {ink} on a selected row is {k:.1}:1");
+                for surface in [p.bg, p.sidebar, p.card] {
+                    let selected = crate::widgets::lerp_color(surface, p.accent, if p.dark { 0.15 } else { 0.10 });
+                    for (ink, c) in [("text", p.text), ("dim", p.text_dim), ("accent", p.accent)] {
+                        let k = contrast(c, selected);
+                        assert!(k >= 4.5, "{theme:?}/{accent:?}: {ink} on a selected row is {k:.1}:1");
+                    }
                 }
                 for (name, fill) in [("accent", p.accent_fill), ("red", p.red_fill)] {
                     let on = contrast(p.on_accent, fill);

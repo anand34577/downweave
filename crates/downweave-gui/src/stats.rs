@@ -11,10 +11,26 @@ use crate::icons::Icon;
 use crate::lang::RichText;
 use crate::widgets::{self, part};
 
+/// Equal adjacent calendar periods. Do not treat days before tracking began as zeroes.
+#[derive(Debug, PartialEq)]
+struct Volume {
+    bytes: u64,
+    active: usize,
+    previous: Option<u64>,
+}
+
+fn volume(days: &[downweave_core::DayTotal], first_day: Option<i64>) -> Volume {
+    let (prior, current) = days.split_at(days.len() / 2);
+    let sum = |period: &[downweave_core::DayTotal]| period.iter().fold(0u64, |sum, d| sum.saturating_add(d.bytes));
+    let previous = prior.first().filter(|day| first_day.is_some_and(|start| start <= day.day)).map(|_| sum(prior));
+    Volume { bytes: sum(current), active: current.iter().filter(|d| d.bytes > 0).count(), previous }
+}
+
 impl DownweaveApp {
     pub fn stats_page(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        let s = self.snap.stats.clone();
+        let snapshot = self.snap.clone();
+        let s = &snapshot.stats;
         let now = now_unix();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 20 }).show(ui, |ui| {
@@ -71,27 +87,69 @@ impl DownweaveApp {
                 let wide = ui.available_width() > 900.0;
                 let days_chart = |ui: &mut Ui| {
                     part(ui, &p, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(18.0);
-                            widgets::caption(ui, "Last 30 days", &p);
+                        let key = egui::Id::unique("downweave-volume-period");
+                        let mut count = ui
+                            .data_mut(|d| d.get_persisted::<usize>(key))
+                            .filter(|n| matches!(n, 7 | 30 | 90))
+                            .unwrap_or(30);
+                        ui.horizontal_wrapped(|ui| {
+                            widgets::caption(ui, "Daily volume", &p);
+                            if widgets::segmented(ui, &mut count, &[(7, "7 d"), (30, "30 d"), (90, "90 d")], &p)
+                                .changed()
+                            {
+                                ui.data_mut(|d| d.insert_persisted(key, count));
+                            }
                         });
-                        widgets::day_bars(ui, &s.recent_days(30, now), &p, 160.0);
+                        let days = s.recent_days(2 * count, now);
+                        let first = (s.first_seen > 0).then(|| downweave_core::util::day_index(s.first_seen));
+                        let totals = volume(&days, first);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format_bytes(totals.bytes))
+                                    .family(p.number_family(true))
+                                    .size(15.0)
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} active days", totals.active)).size(12.0).color(p.text_dim),
+                            );
+                            if let Some(previous) = totals.previous {
+                                ui.label(
+                                    RichText::new(format!("Previous {count} days \u{00b7} {}", format_bytes(previous)))
+                                        .size(12.0)
+                                        .color(p.text_dim),
+                                );
+                            }
+                        });
+                        widgets::day_bars(ui, &days[count..], &p, 134.0);
+                        ui.label(
+                            RichText::new("Click a day to pin it. Use arrow keys to move and Esc to clear.")
+                                .size(12.0)
+                                .color(p.text_dim),
+                        );
                     });
                 };
-                let history = self.snap.history.clone();
+                let history = &snapshot.history;
                 let speed = self.snap.speed;
                 let live_chart = |ui: &mut Ui| {
                     part(ui, &p, |ui| {
                         ui.horizontal(|ui| {
-                            ui.set_min_height(18.0);
-                            widgets::caption(ui, "Live throughput, last minute", &p);
+                            ui.set_min_height(crate::theme::CONTROL_H);
+                            widgets::caption(ui, "Live throughput", &p);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(format_speed(speed)).family(crate::theme::semi()).color(p.accent),
+                                    RichText::new(format_speed(speed)).family(p.number_family(true)).color(p.accent),
                                 );
                             });
                         });
-                        widgets::area_chart(ui, &history, vec2(ui.available_width(), 160.0), p.accent, &p);
+                        let series = p.chart_values(history);
+                        if !series.is_empty() {
+                            let mean = series.iter().map(|&v| f64::from(v)).sum::<f64>() / series.len() as f64;
+                            ui.label(
+                                RichText::new(format!("Average {}", format_speed(mean))).size(12.0).color(p.text_dim),
+                            );
+                        }
+                        widgets::area_chart(ui, history, vec2(ui.available_width(), 134.0), p.accent, &p);
                     });
                 };
                 if wide {
@@ -165,17 +223,18 @@ impl DownweaveApp {
     }
 
     fn category_rows(&self) -> Vec<(String, Option<Category>, usize, u64)> {
+        let mut totals = HashMap::new();
+        for d in &self.snap.downloads {
+            let (count, bytes) = totals.entry(d.category).or_insert((0usize, 0u64));
+            *count += 1;
+            *bytes = bytes.saturating_add(d.downloaded);
+        }
         let mut rows: Vec<_> = self
             .cfg
             .categories()
             .into_iter()
             .map(|c| {
-                let (n, bytes) = self
-                    .snap
-                    .downloads
-                    .iter()
-                    .filter(|d| d.category == c)
-                    .fold((0, 0), |(n, b), d| (n + 1, b + d.downloaded));
+                let (n, bytes) = totals.get(&c).copied().unwrap_or_default();
                 (self.cfg.category_label(c), Some(c), n, bytes)
             })
             .filter(|r| r.2 > 0)
@@ -187,14 +246,30 @@ impl DownweaveApp {
     fn host_rows(&self) -> Vec<(String, Option<Category>, usize, u64)> {
         let mut map: HashMap<String, (usize, u64)> = HashMap::new();
         for d in self.snap.downloads.iter().filter(|d| d.status != Status::Failed) {
-            let host = d.url.split("://").nth(1).and_then(|r| r.split(['/', '?', ':']).next()).unwrap_or("").to_owned();
+            let host = crate::capture::host_of(&d.url);
             let e = map.entry(host).or_default();
             e.0 += 1;
-            e.1 += d.downloaded;
+            e.1 = e.1.saturating_add(d.downloaded);
         }
         let mut rows: Vec<_> = map.into_iter().map(|(h, (n, b))| (h, None, n, b)).collect();
-        rows.sort_by_key(|r| std::cmp::Reverse(r.3));
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
         rows.truncate(6);
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adjacent_periods_exclude_prehistory() {
+        let days: Vec<_> = [4, 3, 0, 9]
+            .into_iter()
+            .enumerate()
+            .map(|(i, bytes)| downweave_core::DayTotal { day: i as i64, bytes })
+            .collect();
+        assert_eq!(volume(&days, Some(0)), Volume { bytes: 9, active: 1, previous: Some(7) });
+        assert_eq!(volume(&days, Some(1)).previous, None);
+        assert_eq!(volume(&[], None), Volume { bytes: 0, active: 0, previous: None });
     }
 }

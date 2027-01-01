@@ -1,7 +1,9 @@
 //! Settings page with a tabbed layout.
 
 use downweave_core::util::{format_bytes, format_duration};
-use downweave_core::{Accent, ApiState, Category, CloseAction, Config, ExistingFile, Theme};
+use downweave_core::{
+    Accent, ApiState, Category, ChartStyle, ChartWindow, CloseAction, Config, ExistingFile, Theme, UiFont,
+};
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Sense, Stroke, StrokeKind, Ui, vec2};
 
 use crate::app::DownweaveApp;
@@ -486,6 +488,101 @@ impl DownweaveApp {
                         }
                     });
                 });
+                section(ui, &p, "Typography", |ui| {
+                    row(ui, &p, "Interface font", "Choose the typeface for menus, file names and body text.", |ui| {
+                        let faces = [
+                            (UiFont::Plex, "IBM Plex Sans"),
+                            (UiFont::UbuntuLight, "Ubuntu Light"),
+                            (UiFont::PlexSemiBold, "Plex SemiBold"),
+                        ];
+                        let label = faces.iter().find(|(f, _)| *f == draft.ui_font).map_or("", |pair| pair.1);
+                        widgets::dropdown(&p, "interface-face")
+                            .width(158.0)
+                            .selected_text(RichText::new(label).family(theme::font_sample(draft.ui_font)))
+                            .show_ui(ui, |ui| {
+                                for (face, label) in faces {
+                                    ui.selectable_value(
+                                        &mut draft.ui_font,
+                                        face,
+                                        RichText::new(label).family(theme::font_sample(face)).size(15.0),
+                                    );
+                                }
+                            });
+                    });
+                    row(
+                        ui,
+                        &p,
+                        "Fixed-width numbers",
+                        "Align digits in transfer columns, speed readings and key statistics.",
+                        |ui| {
+                            toggle(ui, &mut draft.fixed_width_numbers, &p);
+                        },
+                    );
+                    if !collecting() {
+                        let preview = Palette::from_config(draft, p.dark);
+                        egui::Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(theme::radius::MD))
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    widgets::icon(ui, Icon::File, 18.0, p.accent);
+                                    ui.label(
+                                        RichText::new("Aa  Download Manager")
+                                            .family(theme::font_sample(draft.ui_font))
+                                            .size(16.0)
+                                            .color(p.text),
+                                    );
+                                    ui.label(
+                                        RichText::new("0123456789")
+                                            .size(15.0)
+                                            .family(preview.number_family(false))
+                                            .color(p.text_dim),
+                                    );
+                                });
+                            });
+                    }
+                });
+                section(ui, &p, "Speed charts", |ui| {
+                    row(
+                        ui,
+                        &p,
+                        "Chart style",
+                        "Applies to Overview, Statistics, connection charts and transfer details.",
+                        |ui| {
+                            widgets::segmented(
+                                ui,
+                                &mut draft.chart_style,
+                                &[(ChartStyle::Area, "Area"), (ChartStyle::Line, "Line"), (ChartStyle::Bars, "Bars")],
+                                &p,
+                            );
+                        },
+                    );
+                    row(ui, &p, "Time window", "Choose how much of the latest transfer history to show.", |ui| {
+                        widgets::segmented(
+                            ui,
+                            &mut draft.chart_window,
+                            &[
+                                (ChartWindow::Short, "15 s"),
+                                (ChartWindow::Medium, "30 s"),
+                                (ChartWindow::Minute, "60 s"),
+                            ],
+                            &p,
+                        );
+                    });
+                    if !collecting() && self.snap.history.iter().any(|&v| v > 0.0) {
+                        let preview = Palette::from_config(draft, p.dark);
+                        widgets::area_chart(
+                            ui,
+                            &self.snap.history,
+                            vec2(ui.available_width(), 96.0),
+                            preview.accent,
+                            &preview,
+                        );
+                    }
+                });
                 section(ui, &p, "Text and spacing", |ui| {
                     row(ui, &p, "Language", "The language of menus, buttons and messages. Applies right away.", |ui| {
                         let choices = downweave_core::Language::ALL.map(|l| (l, l.label()));
@@ -498,21 +595,24 @@ impl DownweaveApp {
                         "Scales everything, dialogs and small windows too. Ctrl + and Ctrl − also work.",
                         |ui| {
                             let mut pct = (draft.ui_scale * 100.0).round() as i32;
-                            widgets::segmented(
-                                ui,
-                                &mut pct,
-                                &[
-                                    (70, "70%"),
-                                    (80, "80%"),
-                                    (90, "90%"),
-                                    (100, "100%"),
-                                    (110, "110%"),
-                                    (125, "125%"),
-                                    (150, "150%"),
-                                ],
-                                &p,
-                            );
+                            widgets::dropdown(&p, "interface-scale")
+                                .width(100.0)
+                                .selected_text(format!("{pct}%"))
+                                .show_ui(ui, |ui| {
+                                    for level in [70, 80, 90, 100, 110, 115, 120, 125, 135, 150, 175, 200] {
+                                        ui.selectable_value(&mut pct, level, format!("{level}%"));
+                                    }
+                                });
                             draft.ui_scale = pct as f32 / 100.0;
+                        },
+                    );
+                    row(
+                        ui,
+                        &p,
+                        "Reduce motion",
+                        "Keep progress and status updates, but skip sliding controls, fades and chart scrolling.",
+                        |ui| {
+                            toggle(ui, &mut draft.reduce_motion, &p);
                         },
                     );
                     row(
@@ -662,7 +762,7 @@ impl DownweaveApp {
                         ui,
                         &p,
                         "Delete to the Recycle Bin",
-                        "Finished files you delete here can be restored. Off: they are gone for good. Unfinished data is always deleted right away.",
+                        "Use system trash for completed files. If that fails, Downweave keeps the entry. Turning this off deletes files permanently. Partial data is always deleted directly.",
                         |ui| {
                             toggle(ui, &mut draft.use_recycle_bin, &p);
                         },
@@ -1067,11 +1167,7 @@ fn tab_button(ui: &mut Ui, icon: Icon, label: &str, selected: bool, p: &Palette,
     let galley = ui.painter().lay(label.to_owned(), font, p.text);
     let width = if full_width { ui.available_width() } else { galley.size().x + 46.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
-    if selected {
-        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::radius::MD), p.selected_fill());
-    } else if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::radius::MD), p.card_hover);
-    }
+    widgets::row_surface(ui, rect, response.id, selected, response.hovered(), p);
     let color = if selected { p.accent } else { p.text_dim };
     icons::paint(
         ui.painter(),
@@ -1210,13 +1306,17 @@ fn mark_jump(ui: &Ui, p: &Palette, label: &str, rect: egui::Rect) {
             *jump = None;
             return;
         }
-        let strength = (1.0 - age as f32 / 2.5) * 0.22;
+        let strength = if theme::reduced_motion() { 0.10 } else { (1.0 - age as f32 / 2.5) * 0.16 };
         ui.painter().rect_filled(
             rect.expand2(vec2(6.0, 2.0)),
             CornerRadius::same(crate::theme::radius::SM),
             p.accent.gamma_multiply(strength),
         );
-        ui.ctx().request_repaint();
+        if theme::reduced_motion() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((2.5 - age).max(0.01)));
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
     });
 }
 
@@ -1237,6 +1337,19 @@ pub(crate) fn row(ui: &mut Ui, p: &Palette, label: &str, help: &str, add: impl F
     // Dividers go between rows only, never after the last one in a group.
     if ui.min_rect().height() > 4.0 {
         divider(ui, p, width);
+    }
+    if width < 340.0 || known.is_some_and(|w| w + 156.0 > width) {
+        let stacked = ui.vertical(|ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(RichText::new(label).color(p.text)).wrap());
+            if !help.is_empty() {
+                ui.add(egui::Label::new(RichText::new(help).size(12.0).color(p.text_dim)).wrap());
+            }
+            let used = ui.horizontal(|ui| widgets::named(label, || add(ui))).response.rect.width();
+            ui.data_mut(|d| d.insert_temp(key, used));
+        });
+        mark_jump(ui, p, label, stacked.response.rect);
+        return;
     }
     let line = ui.horizontal(|ui| {
         ui.set_max_width(width);
@@ -1352,7 +1465,8 @@ fn accent_swatch(ui: &mut Ui, accent: Accent, selected: bool, p: &Palette) -> eg
     let (rect, response) = ui.allocate_exact_size(vec2(92.0, 36.0), Sense::click());
     let color = Palette::new(if p.dark { Theme::Dark } else { Theme::Light }, accent, p.dark).accent_fill;
     let painter = ui.painter();
-    let bg = if selected { p.card_hover } else { p.card };
+    let hot = widgets::fade(ui, response.id.with("swatch"), selected || response.hovered() || response.has_focus());
+    let bg = widgets::lerp_color(p.card, p.card_hover, hot);
     let stroke = if selected { Stroke::new(2.0, color) } else { Stroke::new(1.0, p.border) };
     painter.rect(rect, CornerRadius::same(crate::theme::radius::MD), bg, stroke, StrokeKind::Inside);
     painter.circle_filled(rect.left_center() + vec2(18.0, 0.0), 8.0, color);
@@ -1787,7 +1901,22 @@ fn restore_section(draft: &mut Config, tab: Tab) {
             minimize_to_tray
         ),
         Tab::Notifications => reset!(completion_sound, notifications),
-        Tab::Appearance => reset!(theme, accent, language, ui_scale, compact_rows, card_view, system_title_bar),
+        Tab::Appearance => {
+            reset!(
+                theme,
+                accent,
+                language,
+                ui_scale,
+                compact_rows,
+                reduce_motion,
+                ui_font,
+                fixed_width_numbers,
+                chart_style,
+                chart_window,
+                card_view,
+                system_title_bar
+            )
+        }
         Tab::Connection => reset!(
             use_recycle_bin,
             mark_from_internet,
@@ -1921,7 +2050,17 @@ mod section_tests {
     fn restoring_appearance_preserves_network_and_queues() {
         let mut cfg = Config { proxy: Some("http://localhost:8080".into()), connections: 17, ..Default::default() };
         let queues = cfg.queues.clone();
+        cfg.reduce_motion = true;
+        cfg.ui_font = UiFont::PlexSemiBold;
+        cfg.fixed_width_numbers = true;
+        cfg.chart_style = ChartStyle::Line;
+        cfg.chart_window = ChartWindow::Short;
         restore_section(&mut cfg, Tab::Appearance);
+        assert!(!cfg.reduce_motion);
+        assert_eq!(
+            (cfg.ui_font, cfg.fixed_width_numbers, cfg.chart_style, cfg.chart_window),
+            (UiFont::Plex, false, ChartStyle::Area, ChartWindow::Minute)
+        );
         assert_eq!(cfg.proxy.as_deref(), Some("http://localhost:8080"));
         assert_eq!(cfg.connections, 17);
         assert_eq!(cfg.queues, queues);

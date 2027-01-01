@@ -179,6 +179,36 @@ The scripts that build the installers and packages are in [`packaging/`](packagi
 
 ## Using it
 
+### Finding and managing downloads
+
+Press **Ctrl+F** to search file names and links within the current view. Use the filter
+menu beside search, or combine terms such as **ext:zip status:paused** and
+**project files ext:pdf**. **status:active** includes connecting, downloading and verifying.
+**Pause shown** and **Resume shown** affect matching rows only. Resume shown skips
+items waiting for a replacement link. **Show all** resets the search and sidebar filter.
+
+**Remove from list** keeps files on disk. With system trash enabled, a failed trash
+operation keeps the completed entry for another attempt. Deleting unfinished data is permanent.
+
+### Desktop appearance and motion
+
+Open **Settings > Appearance** to preview IBM Plex Sans, Ubuntu Light or Plex
+SemiBold. Enable **Fixed-width numbers** to keep digits aligned as speeds and
+percentages change. Interface scaling also applies to dialogs.
+
+Under **Speed charts**, choose an area, line or bar chart and a 15-, 30- or
+60-second window. The default is a 60-second area chart. Hover over a chart to
+read a sample. When there is no recent traffic, **Overview** offers paste,
+import and shortcuts for waiting or failed downloads.
+
+In **Statistics**, select 7, 30 or 90 days to see total volume and active days.
+The previous period appears when enough history is available. Click a daily bar
+to pin its reading, move with Left or Right, and press Esc to clear it.
+
+Enable **Reduce motion** in **Appearance** for instant transitions. Progress,
+speed and status continue updating. Windows animation preferences are also respected
+when the app applies its theme.
+
 ### Refreshing an expired link
 
 Signed links (cloud drives, file hosts, CDNs) often expire. When a download stops with

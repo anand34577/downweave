@@ -811,7 +811,8 @@ fn short_url(url: &str) -> String {
 }
 
 pub(crate) fn host_of(url: &str) -> String {
-    url.split_once("://").map_or(url, |(_, rest)| rest).split(['/', '?', '#']).next().unwrap_or("").to_owned()
+    let authority = url.split_once("://").map_or(url, |(_, rest)| rest).split(['/', '?', '#']).next().unwrap_or("");
+    authority.rsplit('@').next().unwrap_or("").to_owned()
 }
 
 #[cfg(test)]
@@ -820,6 +821,7 @@ mod tests {
 
     #[test]
     fn link_labels() {
+        assert_eq!(host_of("https://user:secret@[::1]:8080/a?key=1"), "[::1]:8080");
         assert_eq!(short_url("https://example.com/files/a.zip?x=1"), "a.zip");
         assert_eq!(short_url("https://example.com/files/"), "files");
         assert_eq!(short_url("https://example.com"), "example.com");

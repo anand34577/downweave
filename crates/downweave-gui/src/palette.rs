@@ -141,6 +141,7 @@ impl DownweaveApp {
             }
             let items = self.palette_commands(&pal.query, &pal.settings);
             let last = items.len().saturating_sub(1);
+            pal.cursor = pal.cursor.min(last);
             let moved = ui.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp));
             ui.input(|i| {
                 if i.key_pressed(Key::ArrowDown) {
@@ -166,12 +167,9 @@ impl DownweaveApp {
                     let selected = n == pal.cursor;
                     // The whole row is the target and the highlight, not just its text.
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::click());
-                    if selected || resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(crate::theme::radius::SM),
-                            if selected { p.accent.gamma_multiply(0.18) } else { p.card_hover },
-                        );
+                    crate::widgets::row_surface(ui, rect, resp.id, selected, resp.hovered() || resp.has_focus(), &p);
+                    if resp.has_focus() {
+                        crate::widgets::focus_ring(ui, rect.shrink(3.0), crate::theme::radius::SM, &p);
                     }
                     let icon_rect =
                         egui::Rect::from_center_size(rect.left_center() + vec2(16.0, 0.0), vec2(14.0, 14.0));
@@ -179,11 +177,16 @@ impl DownweaveApp {
                     ui.painter().say(
                         rect.left_center() + vec2(36.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        label,
+                        crate::widgets::fit_text(
+                            ui.painter(),
+                            label,
+                            &egui::FontId::proportional(crate::theme::size::MD),
+                            rect.width() - 44.0,
+                        ),
                         egui::FontId::proportional(crate::theme::size::MD),
                         if selected { p.text } else { p.text_dim },
                     );
-                    if selected && moved {
+                    if selected && (moved || edit.changed()) {
                         ui.scroll_to_rect(rect, None);
                     }
                     resp.widget_info(|| crate::lang::selected(egui::Role::Button, true, selected, label));

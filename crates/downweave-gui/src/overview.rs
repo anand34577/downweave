@@ -17,15 +17,16 @@ impl DownweaveApp {
         let now = now_unix();
         let snap = self.snap.clone();
 
-        let active: Vec<DownloadView> = snap.downloads.iter().filter(|d| d.status.is_active()).cloned().collect();
+        let active: Vec<_> = snap.downloads.iter().filter(|d| d.status.is_active()).take(6).collect();
+        let running = self.tally.count(Status::is_active);
         let waiting = self.tally.count(|s| matches!(s, Status::Queued | Status::Paused));
         let queued = self.tally.count(|s| s == Status::Queued);
-        let left: u64 = snap
+        let remaining = snap
             .downloads
             .iter()
             .filter(|d| d.status.is_active() || d.status == Status::Queued)
-            .filter_map(|d| d.total.map(|t| t.saturating_sub(d.downloaded)))
-            .sum();
+            .try_fold(0u64, |sum, d| sum.checked_add(d.total?.saturating_sub(d.downloaded)));
+        let left = remaining.unwrap_or_default();
         let eta = (snap.speed > 1.0 && left > 0 && !self.connection_lost()).then(|| (left as f64 / snap.speed) as u64);
         let week: u64 = snap.stats.recent_days(7, now).iter().map(|d| d.bytes).sum();
 
@@ -36,7 +37,7 @@ impl DownweaveApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        RichText::new(greeting(active.len(), queued, waiting - queued))
+                        RichText::new(greeting(running, queued, waiting - queued))
                             .size(crate::theme::size::SM)
                             .color(p.text_dim),
                     );
@@ -58,53 +59,134 @@ impl DownweaveApp {
                         if link.clicked() {
                             self.page = Page::Downloads;
                             self.filter = ListFilter::Failed;
+                            self.search.clear();
                         }
                     }
                 });
                 ui.add_space(12.0);
                 self.checklist_card(ui);
-                // The live speed, with the last minute beside it (or below when narrow).
+                // Keep the live panel until the last transfer has left the graph.
                 let live = snap.speed > 1.0;
-                let beside = ui.available_width() > 720.0;
-                let reading = |ui: &mut Ui| {
-                    let (value, color) =
-                        if live { (format_speed(snap.speed), p.text) } else { ("Idle".to_owned(), p.text_dim) };
-                    ui.label(
-                        RichText::new(value)
-                            .size(crate::theme::size::DISPLAY)
-                            .family(crate::theme::semi())
-                            .color(color),
-                    );
-                    let lines = match (active.len(), eta) {
-                        (0, _) if waiting > 0 => [standing(queued, waiting - queued), String::new()],
-                        (0, _) => ["Nothing is downloading.".to_owned(), "Paste a link to begin.".to_owned()],
-                        (_, Some(eta)) => {
-                            [format!("{} left", format_bytes(left)), format!("about {} to go", format_duration(eta))]
-                        }
-                        (n, None) => [format!("{n} downloading"), String::new()],
-                    };
-                    for line in lines.iter().filter(|l| !l.is_empty()) {
-                        ui.label(RichText::new(line).color(p.text_dim));
-                    }
-                    ui.add_space(8.0);
-                    widgets::button(ui, ButtonKind::Ghost, Some(Icon::Paste), "Paste links", true, &p).clicked()
-                };
+                let show_chart = running > 0 || live || p.chart_values(&snap.history).iter().any(|&v| v > 0.0);
                 let mut paste = false;
-                if beside {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(vec2(210.0, 128.0), Layout::top_down(Align::Min), |ui| {
-                            ui.set_min_width(210.0);
-                            paste = reading(ui);
-                        });
-                        widgets::area_chart(ui, &snap.history, vec2(ui.available_width(), 128.0), p.accent, &p);
+                let mut open = None;
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(egui::CornerRadius::same(crate::theme::radius::LG))
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if show_chart {
+                            let reading = |ui: &mut Ui| {
+                                ui.horizontal(|ui| {
+                                    widgets::icon(ui, Icon::Gauge, 16.0, p.accent);
+                                    widgets::caption(ui, "Download speed", &p);
+                                });
+                                let value =
+                                    if live || running > 0 { format_speed(snap.speed) } else { "Idle".to_string() };
+                                ui.label(
+                                    RichText::new(value)
+                                        .size(crate::theme::size::DISPLAY)
+                                        .family(if running > 0 || live {
+                                            p.number_family(true)
+                                        } else {
+                                            crate::theme::semi()
+                                        })
+                                        .color(if live { p.text } else { p.text_dim }),
+                                );
+                                let detail = match (running, eta) {
+                                    (0, _) if waiting > 0 => standing(queued, waiting - queued),
+                                    (0, _) => "Nothing is downloading.".into(),
+                                    (_, Some(eta)) => {
+                                        format!("{} left \u{00b7} ~{}", format_bytes(left), format_duration(eta))
+                                    }
+                                    (n, None) => format!("{n} downloading"),
+                                };
+                                ui.label(RichText::new(detail).size(crate::theme::size::SM).color(p.text_dim));
+                                ui.add_space(4.0);
+                                widgets::button(ui, ButtonKind::Ghost, Some(Icon::Paste), "Paste links", true, &p)
+                                    .clicked()
+                            };
+                            if ui.available_width() >= 600.0 {
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(222.0, 122.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(222.0);
+                                            paste = reading(ui);
+                                        },
+                                    );
+                                    widgets::area_chart(
+                                        ui,
+                                        &snap.history,
+                                        vec2(ui.available_width(), 122.0),
+                                        p.accent,
+                                        &p,
+                                    );
+                                });
+                            } else {
+                                paste = reading(ui);
+                                ui.add_space(6.0);
+                                widgets::area_chart(ui, &snap.history, vec2(ui.available_width(), 100.0), p.accent, &p);
+                            }
+                        } else {
+                            // A dormant chart offers no information. Surface a useful next action.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                paste = widgets::button(
+                                    ui,
+                                    ButtonKind::Primary,
+                                    Some(Icon::Paste),
+                                    "Paste links",
+                                    true,
+                                    &p,
+                                )
+                                .tip("Paste links to add (Ctrl+V)")
+                                .clicked();
+                                if waiting > 0
+                                    && widgets::button(
+                                        ui,
+                                        ButtonKind::Ghost,
+                                        Some(Icon::Clock),
+                                        "Review waiting",
+                                        true,
+                                        &p,
+                                    )
+                                    .clicked()
+                                {
+                                    open = Some(ListFilter::Waiting);
+                                }
+                                if self.tally.count(|s| s == Status::Failed) > 0
+                                    && widgets::button(
+                                        ui,
+                                        ButtonKind::Ghost,
+                                        Some(Icon::Warning),
+                                        "Review failed",
+                                        true,
+                                        &p,
+                                    )
+                                    .clicked()
+                                {
+                                    open = Some(ListFilter::Failed);
+                                }
+                                if widgets::button(ui, ButtonKind::Tool, Some(Icon::Import), "Import links", true, &p)
+                                    .tip("Import links from a text file (Ctrl+O)")
+                                    .clicked()
+                                {
+                                    self.import_links();
+                                }
+                            });
+                        }
                     });
-                } else {
-                    paste = reading(ui);
-                    ui.add_space(12.0);
-                    widgets::area_chart(ui, &snap.history, vec2(ui.available_width(), 110.0), p.accent, &p);
-                }
                 if paste {
                     self.paste_links();
+                }
+                if let Some(filter) = open {
+                    self.search.clear();
+                    self.filter = filter;
+                    self.page = Page::Downloads;
                 }
                 ui.add_space(16.0);
 
@@ -143,7 +225,10 @@ impl DownweaveApp {
                 ];
                 match widgets::stat_strip(ui, &stats, &p) {
                     Some(0 | 1) => self.page = Page::Stats,
-                    Some(2) => (self.page, self.filter) = (Page::Downloads, ListFilter::Waiting),
+                    Some(2) => {
+                        self.search.clear();
+                        (self.page, self.filter) = (Page::Downloads, ListFilter::Waiting);
+                    }
                     Some(_) => self.page = Page::History,
                     None => {}
                 }
@@ -175,26 +260,21 @@ impl DownweaveApp {
         self.open_add(text.filter(|t| crate::dialogs::has_links(t)));
     }
 
-    fn overview_active(&mut self, ui: &mut Ui, active: &[DownloadView]) {
+    fn overview_active(&mut self, ui: &mut Ui, active: &[&DownloadView]) {
         let p = self.palette;
         part(ui, &p, |ui| {
             if widgets::card_header(ui, "Downloading", Some("See all"), &p) {
                 self.page = Page::Downloads;
                 self.filter = ListFilter::Active;
+                self.search.clear();
             }
             if active.is_empty() {
                 empty_line(ui, &p, Icon::Download, "Nothing is downloading right now.");
             }
-            for d in active.iter().take(6) {
+            for &d in active {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
                 let painter = ui.painter();
-                if response.hovered() {
-                    painter.rect_filled(
-                        rect.expand2(vec2(6.0, 0.0)),
-                        egui::CornerRadius::same(crate::theme::radius::MD),
-                        p.card_hover,
-                    );
-                }
+                widgets::row_surface(ui, rect.expand2(vec2(6.0, 0.0)), response.id, false, response.hovered(), &p);
                 crate::icons::paint(
                     painter,
                     egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 11.0), vec2(20.0, 20.0)),
@@ -281,13 +361,7 @@ impl DownweaveApp {
                 let ok = e.status == Status::Completed;
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                 let painter = ui.painter();
-                if response.hovered() {
-                    painter.rect_filled(
-                        rect.expand2(vec2(6.0, 0.0)),
-                        egui::CornerRadius::same(crate::theme::radius::MD),
-                        p.card_hover,
-                    );
-                }
+                widgets::row_surface(ui, rect.expand2(vec2(6.0, 0.0)), response.id, false, response.hovered(), &p);
                 crate::icons::paint(
                     painter,
                     egui::Rect::from_min_size(rect.left_center() - vec2(0.0, 9.0), vec2(18.0, 18.0)),

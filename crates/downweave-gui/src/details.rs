@@ -735,7 +735,7 @@ impl DownweaveApp {
             widgets::caption(ui, "Speed", &p);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Nothing sampled this session: no peak to show, rather than "peak 0 B/s".
-                let peak = d.history.iter().copied().fold(0.0f32, f32::max);
+                let peak = p.chart_values(&d.history).iter().copied().fold(0.0f32, f32::max);
                 if peak > 0.0 {
                     ui.label(RichText::new(format!("peak {}", format_speed(peak as f64))).size(12.0).color(p.text_dim));
                 }

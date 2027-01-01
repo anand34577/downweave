@@ -435,12 +435,13 @@ fn history_row(
         crate::lang::selected(egui::Role::Button, true, selected, crate::widgets::display_name(&e.file_name, &e.url))
     });
     // The row's buttons come forward with the pointer or the selection.
-    let forward = widgets::fade(ui, response.id.with("hover"), selected || ui.rect_contains_pointer(rect));
+    let key = ui.scope_id().with(("history-row", e.id, e.finished_at));
+    let hot = ui.rect_contains_pointer(rect) || response.has_focus();
+    let forward = widgets::fade(ui, key.with("actions"), selected || hot);
     let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, CornerRadius::same(crate::theme::radius::MD), p.selected_fill());
-    } else if ui.rect_contains_pointer(rect) {
-        painter.rect_filled(rect, CornerRadius::same(crate::theme::radius::MD), p.card_hover);
+    widgets::row_surface(ui, rect, key, selected, hot, p);
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(3.0), crate::theme::radius::MD, p);
     }
     painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border.gamma_multiply(0.7)));
     let ic = egui::Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), vec2(18.0, 18.0));
