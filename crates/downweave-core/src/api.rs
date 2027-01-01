@@ -5,9 +5,8 @@
 //!
 //! Security model:
 //! * Loopback only – never reachable from the network.
-//! * Requests carrying a web `Origin` (`http://`/`https://`) are rejected, so
-//!   pages you visit can't queue downloads behind your back. Extensions send
-//!   `chrome-extension://` / `moz-extension://` origins.
+//! * Native clients omit Origin. Only a single Chrome or Firefox extension
+//!   origin is accepted from browsers. This check does not authenticate an extension.
 //! * The `Host` header must name the loopback address, which defeats DNS
 //!   rebinding (a web page whose domain is made to resolve to 127.0.0.1 still
 //!   sends its own host name).
@@ -92,6 +91,22 @@ pub(crate) struct Request {
 impl Request {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn allowed_origin(&self) -> bool {
+        let mut origins = self.headers.iter().filter(|(name, _)| name == "origin");
+        let Some((_, origin)) = origins.next() else {
+            return true;
+        };
+        if origins.next().is_some() {
+            return false;
+        }
+        let Some((scheme, id)) = origin.split_once("://") else {
+            return false;
+        };
+        matches!(scheme, "chrome-extension" | "moz-extension")
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }
 
     /// One of the app's own `x-downweave-…` headers, or the same under an earlier name.
@@ -298,7 +313,7 @@ async fn handle(mut stream: TcpStream, inner: Weak<Inner>) {
     let Ok(Some(req)) = tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await else { return };
 
     // Web pages must never drive the API.
-    if req.header("origin").is_some_and(|o| o.starts_with("http://") || o.starts_with("https://")) {
+    if !req.allowed_origin() {
         return respond(&mut stream, 403, &Message { error: "web origins are not allowed" }).await;
     }
     if !req.header("host").is_some_and(is_loopback_host) {
@@ -611,6 +626,31 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_loopback_host;
+
+    #[test]
+    fn native_and_extension_origins_only() {
+        let mut request = super::Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: vec![],
+            body: vec![],
+        };
+        assert!(request.allowed_origin());
+        for (value, ok) in [
+            ("chrome-extension://abc", true),
+            ("moz-extension://abc-123", true),
+            ("null", false),
+            ("https://example.com", false),
+            ("chrome-extension://", false),
+            ("moz-extension://abc/path", false),
+        ] {
+            request.headers = vec![("origin".into(), value.into())];
+            assert_eq!(request.allowed_origin(), ok);
+        }
+        request.headers = vec![("origin".into(), "chrome-extension://abc".into()); 2];
+        assert!(!request.allowed_origin());
+    }
 
     #[test]
     fn loopback_hosts() {

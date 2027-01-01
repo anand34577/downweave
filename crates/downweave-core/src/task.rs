@@ -171,7 +171,13 @@ pub(crate) enum Outcome {
 
 pub(crate) async fn run(job: Job) -> Outcome {
     let result = match run_inner(&job, false).await {
-        Err(Error::Http(416)) if !job.cancel.is_cancelled() => restart_rejected_ranges(&job).await,
+        Err(reason @ (Error::Http(416) | Error::RangeIgnored))
+            if !job.cancel.is_cancelled()
+                && job.shared.resumable.load(Ordering::Relaxed)
+                && job.shared.table.lock_ok().written() == 0 =>
+        {
+            restart_rejected_ranges(&job, reason).await
+        }
         result => result,
     };
     match result {
@@ -191,10 +197,14 @@ pub(crate) async fn run(job: Job) -> Outcome {
     }
 }
 
-/// A 416 invalidates saved offsets. Drain has completed before this one-time reset.
-async fn restart_rejected_ranges(job: &Job) -> Result<Outcome, Error> {
+/// Workers have drained. Only reset a transfer with no saved progress.
+async fn restart_rejected_ranges(job: &Job, reason: Error) -> Result<Outcome, Error> {
     let destination = job.shared.destination.lock_ok().clone().ok_or(Error::Http(416))?;
-    job.hooks.on_notice("The server rejected the saved byte ranges (HTTP 416). Downloading again from byte zero without range requests.");
+    job.hooks.on_notice(if matches!(reason, Error::Http(416)) {
+        "The server rejected byte ranges (HTTP 416). Retrying with one connection."
+    } else {
+        "The server did not honor byte ranges. Retrying with one connection."
+    });
     let paths = [control::part_path(&destination), control::meta_path(&destination)];
     tokio::task::spawn_blocking(move || {
         for path in paths {
@@ -232,7 +242,10 @@ async fn run_inner(job: &Job, force_single_stream: bool) -> Result<Outcome, Erro
         // The stable link stopped working (a one-time link the browser used
         // up): the address the browser was finally sent to may still work.
         Err(e @ Error::Http(400..=499)) => match fallback(job) {
-            Some(url) => probe_with_retry(job, &url, &headers).await.map_err(|_| e)?,
+            Some(url) => {
+                let safe = headers_for_origin(&job.url, &url, &headers);
+                probe_with_retry(job, &url, &safe).await.map_err(|_| e)?
+            }
             None => return Err(e),
         },
         other => other?,
@@ -627,6 +640,10 @@ pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     a.origin() == b.origin()
 }
 
+pub(crate) fn headers_for_origin(origin: &Url, target: &Url, headers: &HeaderMap) -> HeaderMap {
+    if same_origin(origin, target) { headers.clone() } else { without_credentials(headers.clone()) }
+}
+
 /// The request headers minus the ones that carry credentials.
 pub(crate) fn without_credentials(mut headers: HeaderMap) -> HeaderMap {
     headers.remove(header::COOKIE);
@@ -783,7 +800,7 @@ impl WorkerCtx {
     /// Request headers for `url`: cookies and passwords belong to the host
     /// they were meant for, not to wherever a redirect ends up.
     fn headers_for(&self, url: &Url) -> HeaderMap {
-        if same_origin(&self.origin, url) { self.headers.clone() } else { without_credentials(self.headers.clone()) }
+        headers_for_origin(&self.origin, url, &self.headers)
     }
 
     /// Whether `e` may mean that the redirected link expired. Signed links
@@ -1180,11 +1197,19 @@ async fn open_http(ctx: &WorkerCtx, lane: &Lane, url: &Url, offset: u64, end: u6
         r = tokio::time::timeout(ctx.header_timeout, req.send()) => r.map_err(|_| Error::Timeout)??,
     };
     if ctx.ranged {
-        crate::ranged::check_range(&resp, offset, ctx.total, ctx.etag.is_some())?;
+        crate::ranged::check_range(&resp, offset, end, ctx.total, ctx.etag.as_deref())?;
+    } else if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(Error::RangeIgnored);
     } else if !resp.status().is_success() {
         return Err(probe::http_error(&resp));
     }
 
+    if !ctx.ranged
+        && let (Some(expected), Some(actual)) = (ctx.total, resp.content_length())
+        && expected != actual
+    {
+        return Err(Error::SizeChanged { old: util::format_bytes(expected), new: util::format_bytes(actual) });
+    }
     Ok(Box::pin(resp.bytes_stream().map(|r| r.map_err(Error::from))))
 }
 

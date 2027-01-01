@@ -102,6 +102,7 @@ impl From<reqwest::Error> for Error {
         if let Some(status) = e.status() {
             return Error::Http(status.as_u16());
         }
+        let e = e.without_url();
         if e.is_builder() {
             return Error::InvalidUrl(e.to_string());
         }

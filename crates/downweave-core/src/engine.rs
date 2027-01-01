@@ -697,8 +697,9 @@ impl Engine {
             self.inner.client.read_ok().clone()
         };
         let headers = task::request_headers(options);
-        let look = |url: Url| {
-            let (client, headers) = (client.clone(), headers.clone());
+        let look = |target: Url| {
+            let (client, headers) = (client.clone(), task::headers_for_origin(&url, &target, &headers));
+            let url = target;
             async move {
                 tokio::time::timeout(Duration::from_secs(20), crate::probe::probe(&client, &url, &headers))
                     .await
@@ -1055,17 +1056,21 @@ impl Engine {
 
     /// Discards partial data and downloads from scratch.
     pub fn restart(&self, id: DownloadId) -> Result<(), Error> {
-        self.inner.not_moving(id)?;
-        self.inner.with_item(id, |item, inner| match &mut item.run {
-            Some(run) => {
+        {
+            let mut st = self.inner.lock();
+            let item = st.items.iter_mut().find(|i| i.rec.id == id).ok_or(Error::NotFound)?;
+            if item.moving {
+                return Err(Error::Io(MOVING.into()));
+            }
+            if let Some(run) = &mut item.run {
                 run.on_stop = AfterStop::Restart;
                 run.cancel.cancel();
-            }
-            None => {
+            } else {
                 reset_for_restart(item);
-                inner.set_status(item, Status::Queued);
+                self.inner.set_status(item, Status::Queued);
             }
-        })?;
+            st.dirty = true;
+        }
         self.inner.schedule();
         Ok(())
     }
@@ -1083,6 +1088,10 @@ impl Engine {
             if let Some(run) = &mut st.items[pos].run {
                 run.on_stop = AfterStop::Remove { delete_file };
                 run.cancel.cancel();
+                return Ok(());
+            }
+            if delete_file && st.items[pos].rec.status == Status::Completed {
+                st.items[pos].moving = true;
                 None
             } else {
                 st.dirty = true;
@@ -1090,8 +1099,12 @@ impl Engine {
             }
         };
         if let Some(rec) = removed {
-            cleanup_files(&rec, delete_file, self.config().use_recycle_bin);
+            if delete_file {
+                cleanup_partial(&rec);
+            }
             self.inner.emit(Event::Removed(id));
+        } else {
+            self.inner.delete_completed(id, self.config().use_recycle_bin)?;
         }
         Ok(())
     }
@@ -1124,7 +1137,7 @@ impl Engine {
         let removed: Vec<_> = {
             let mut st = self.inner.lock();
             let (done, keep) =
-                std::mem::take(&mut st.items).into_iter().partition(|i| i.rec.status == Status::Completed);
+                std::mem::take(&mut st.items).into_iter().partition(|i| i.rec.status == Status::Completed && !i.moving);
             st.items = keep;
             st.dirty = true;
             done.into_iter().map(|i: Item| i.rec.id).collect::<Vec<_>>()
@@ -2025,12 +2038,25 @@ impl Inner {
         Ok(())
     }
 
-    /// Refuses what would touch a download's files while they are being moved.
-    fn not_moving(&self, id: DownloadId) -> Result<(), Error> {
-        match self.lock().items.iter().find(|i| i.rec.id == id) {
-            Some(item) if item.moving => Err(Error::Io(MOVING.into())),
-            _ => Ok(()),
+    /// The caller has reserved the file. Never run the system trash operation under the queue lock.
+    fn delete_completed(&self, id: DownloadId, recycle: bool) -> Result<(), Error> {
+        let path = self.lock().items.iter().find(|i| i.rec.id == id).ok_or(Error::NotFound)?.rec.path.clone();
+        let result = util::delete_file(&path, recycle);
+        let mut st = self.lock();
+        let pos = st.items.iter().position(|i| i.rec.id == id).ok_or(Error::NotFound)?;
+        st.dirty = true;
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            let item = &mut st.items[pos];
+            item.moving = false;
+            item.rec.error = Some(error.to_string());
+            return Err(error.into());
         }
+        st.items.remove(pos);
+        drop(st);
+        self.emit(Event::Removed(id));
+        Ok(())
     }
 
     fn set_status(&self, item: &mut Item, status: Status) {
@@ -2313,10 +2339,19 @@ impl Inner {
             st.dirty = true;
             st.stats_dirty = true;
             if let Some(delete_file) = remove {
-                let rec = st.items.remove(pos).rec;
-                drop(st);
-                cleanup_files(&rec, delete_file, config.use_recycle_bin);
-                self.emit(Event::Removed(id));
+                if delete_file && st.items[pos].rec.status == Status::Completed {
+                    st.items[pos].moving = true;
+                    drop(st);
+                    // A failed removal keeps the record and the error for the next snapshot.
+                    let _ = self.delete_completed(id, config.use_recycle_bin);
+                } else {
+                    let rec = st.items.remove(pos).rec;
+                    drop(st);
+                    if delete_file {
+                        cleanup_partial(&rec);
+                    }
+                    self.emit(Event::Removed(id));
+                }
             }
             if send_copy {
                 self.runtime.spawn(Engine::from_inner(Arc::clone(self)).send_copy(id));
@@ -2876,7 +2911,7 @@ fn push_bounded(buf: &mut VecDeque<f32>, value: f32) {
 
 fn reset_for_restart(item: &mut Item) {
     if item.rec.status != Status::Completed {
-        cleanup_files(&item.rec, true, false);
+        cleanup_partial(&item.rec);
     }
     item.auto_retries = 0;
     item.retry_at = None;
@@ -2894,17 +2929,8 @@ fn reset_for_restart(item: &mut Item) {
     item.history.clear();
 }
 
-/// Deletes a download's files: the partial data of an unfinished download,
-/// or the finished file (to the recycle bin when `recycle`, where there is one).
-fn cleanup_files(rec: &Record, delete_file: bool, recycle: bool) {
-    if !delete_file {
-        return;
-    }
-    if rec.status == Status::Completed {
-        if !(recycle && rec.path.exists() && util::move_to_trash(&rec.path)) {
-            let _ = std::fs::remove_file(&rec.path);
-        }
-    } else if rec.path_locked {
+fn cleanup_partial(rec: &Record) {
+    if rec.status != Status::Completed && rec.path_locked {
         let _ = std::fs::remove_file(part_path(&rec.path));
         let _ = std::fs::remove_file(meta_path(&rec.path));
         let _ = std::fs::remove_file(crate::hls::sound_path(&rec.path));

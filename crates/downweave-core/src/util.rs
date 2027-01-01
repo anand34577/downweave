@@ -280,10 +280,22 @@ fn shell_open(target: &std::ffi::OsStr) -> std::io::Result<()> {
 /// Deletes a file, by way of the recycle bin when `recycle`. Says whether it
 /// can be restored from there.
 pub fn delete_file(path: &Path, recycle: bool) -> std::io::Result<bool> {
-    if recycle && move_to_trash(path) {
-        return Ok(true);
+    delete_with(path, recycle, move_to_trash)
+}
+
+fn delete_with(path: &Path, recycle: bool, trash: impl FnOnce(&Path) -> bool) -> std::io::Result<bool> {
+    if !recycle {
+        return std::fs::remove_file(path).map(|()| false);
     }
-    std::fs::remove_file(path).map(|()| false)
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("The path no longer points to a regular file. Check the download folder."));
+    }
+    if !trash(path) {
+        return Err(std::io::Error::other(
+            "Could not move the file to the system trash. Check the download folder and try again.",
+        ));
+    }
+    Ok(true)
 }
 
 /// Moves a file to the recycle bin (trash). `false`: it is still there.
@@ -326,7 +338,7 @@ pub(crate) fn move_to_trash(path: &std::path::Path) -> bool {
         };
         // SAFETY: the structure and the double-zero-ended path outlive the call.
         let code = unsafe { SHFileOperationW(&mut op) };
-        code == 0 && !path.exists()
+        code == 0 && op.fAnyOperationsAborted == 0 && matches!(path.try_exists(), Ok(false))
     }
     #[cfg(target_os = "macos")]
     {
@@ -793,6 +805,15 @@ pub fn check_proxy(proxy: &str) -> std::result::Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trash_failure_never_falls_back_to_permanent_deletion() {
+        let file = std::env::temp_dir().join(super::random_token());
+        std::fs::write(&file, b"preserve").unwrap();
+        assert!(super::delete_with(&file, true, |_| false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"preserve");
+        assert!(!super::delete_with(&file, false, |_| panic!()).unwrap());
+    }
+
     #[test]
     fn file_uris_are_percent_encoded() {
         use super::file_uri;

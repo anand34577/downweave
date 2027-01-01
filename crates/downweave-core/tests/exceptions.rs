@@ -175,6 +175,76 @@ async fn changed_content_range_total_cannot_complete_as_valid_data() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_requests_keep_credentials_at_the_original_origin() {
+    let original = Fixture::start(|_, _| response(403, "", b"")).await;
+    let other = Fixture::start(|_, _| response(200, "", b"file")).await;
+    let engine = engine("fallback-headers");
+    let mut job = NewDownload::new(&original.url);
+    job.options.fallback_url = Some(other.url.clone());
+    job.options.headers =
+        vec![("Cookie".into(), "session=private".into()), ("Authorization".into(), "Bearer private".into())];
+    engine.check_link(&job.url, &job.options).await.unwrap();
+    let id = engine.add(job).unwrap();
+    assert_eq!(settle(&engine, id).await, Status::Completed);
+    assert!(original.requests.lock().unwrap().iter().any(|r| r.contains("private")));
+    assert!(other.requests.lock().unwrap().iter().all(|r| !r.contains("private")));
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_etag_with_same_length_stops_before_commit() {
+    let fixture = Fixture::start(|_, n| {
+        if n == 0 {
+            response(206, "Content-Range: bytes 0-0/4\r\nETag: \"old\"\r\n", b"t")
+        } else {
+            response(206, "Content-Range: bytes 0-3/4\r\nETag: \"new\"\r\n", b"test")
+        }
+    })
+    .await;
+    let engine = engine("etag-change");
+    let id = engine.add(NewDownload::new(&fixture.url)).unwrap();
+    assert_eq!(settle(&engine, id).await, Status::Failed);
+    assert!(engine.download(id).unwrap().error.unwrap().contains("remote file changed"));
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_refuses_a_replaced_directory_and_keeps_the_entry() {
+    let fixture = Fixture::start(|_, _| response(200, "", b"data")).await;
+    let engine = engine("trash-directory");
+    let id = engine.add(NewDownload::new(&fixture.url)).unwrap();
+    assert_eq!(settle(&engine, id).await, Status::Completed);
+    let path = engine.download(id).unwrap().path;
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(engine.remove(id, true).is_err());
+    assert!(path.is_dir() && engine.download(id).is_some());
+    engine.remove(id, false).unwrap();
+    assert!(path.is_dir());
+    std::fs::remove_dir(path).unwrap();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_range_end_retries_as_a_full_stream() {
+    let fixture = Fixture::start(|request, _| {
+        if request.to_lowercase().contains("range: bytes=0-0") {
+            response(206, "Content-Range: bytes 0-0/4\r\n", b"t")
+        } else if request.to_lowercase().contains("range: bytes=") {
+            response(206, "Content-Range: bytes 0-2/4\r\n", b"bad!")
+        } else {
+            response(200, "", b"test")
+        }
+    })
+    .await;
+    let engine = engine("range-end");
+    let id = engine.add(NewDownload::new(&fixture.url)).unwrap();
+    assert_eq!(settle(&engine, id).await, Status::Completed);
+    assert_eq!(std::fs::read(engine.download(id).unwrap().path).unwrap(), b"test");
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drag_reordering_preserves_order_and_rejects_unknown_ids_atomically() {
     let engine = engine("order");
     let mut ids = Vec::new();
