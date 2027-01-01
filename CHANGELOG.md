@@ -6,6 +6,19 @@ All notable changes to Downweave (StewardGet before 0.17, Velox before 0.7) are 
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-01
+
+### Added
+- Press **Ctrl+F** to search downloads by name or link. Combine filters such as `ext:zip status:paused`, then select, pause or resume just the matches.
+- Choose a font, use fixed-width numbers or reduce motion in **Appearance**.
+- Switch between area, line and bar charts for the last 15, 30 or 60 seconds. In **Statistics**, compare 7, 30 or 90 days with the previous period.
+
+### Fixed
+- If moving a completed file to the trash fails, Downweave keeps the file and its list entry so you can try again.
+- Downweave checks byte ranges and file versions more closely to avoid combining parts from different versions of a download.
+- Fallback requests no longer forward cookies or authorization headers to another origin. Settings backups now protect saved credentials when credential protection is enabled.
+- Filtered totals show when file sizes are unknown, and hidden rows no longer stay selected.
+
 ## [0.18.1] - 2026-12-25
 
 ### Changed
